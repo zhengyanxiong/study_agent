@@ -24,6 +24,11 @@ class AgentState:
     trajectory: List[Dict[str, str]] = field(default_factory=list)  # 记录 Thought / Act / Observation
     reflections: List[str] = field(default_factory=list)  # 当前任务跨轮次反思总结
     final_answer: Optional[str] = None
+    trial: int = 0
+    plan_source: str = "fallback"  # llm / fallback，便于观察控制流来源
+    draft_answer: Optional[str] = None
+    success: bool = False
+    llm_errors: List[str] = field(default_factory=list)  # LLM 失败但已兜底的原因
 
 
 @dataclass
