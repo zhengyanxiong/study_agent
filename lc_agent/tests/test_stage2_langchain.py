@@ -1,0 +1,308 @@
+"""阶段二 LangChain 版的离线单测：不访问网络，不依赖 pytest。
+
+跑法（需要 langchain 环境）：
+    .venv/bin/python -m unittest discover -s lc_agent/tests -t .
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import unittest
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
+
+from pydantic import ValidationError
+
+from common_data import MemoryItem
+from lc_agent.agent import LangChainResearchAgent
+from lc_agent.cli import main
+from lc_agent.config import LangChainConfig, LangChainConfigError
+from lc_agent.memory import LongTermMemory
+from lc_agent.schemas import Evaluation, Reflection
+from lc_agent.tools import build_tools, run_python, search_docs
+
+
+class FakeBrain:
+    """按顺序返回预设结果，模拟 LangChainBrain 的四个决策点。"""
+
+    def __init__(
+        self,
+        *,
+        plan_steps: Any = None,
+        actions: Optional[List[Any]] = None,
+        evaluations: Optional[List[Any]] = None,
+        reflections: Optional[List[Any]] = None,
+    ) -> None:
+        self.plan_steps = plan_steps if plan_steps is not None else ["先用 run_python 算，再核对"]
+        self.actions = list(actions) if actions else [
+            ("先算一遍", [["run_python", {"code": "result = 338350"}]])
+        ]
+        self.evaluations = list(evaluations) if evaluations else [
+            Evaluation(passed=True, feedback="通过", final_answer="338350")
+        ]
+        self.reflections = list(reflections) if reflections else [
+            Reflection(reflection="下一轮先跑通代码再结束")
+        ]
+        self.plan_calls = 0
+        self.act_calls = 0
+        self.evaluate_calls = 0
+        self.reflect_calls = 0
+        self.last_act_kwargs: Dict[str, Any] = {}
+
+    @staticmethod
+    def _take(queue: List[Any]) -> Any:
+        item = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def plan(self, *, goal: str, memories: str) -> List[str]:
+        self.plan_calls += 1
+        if isinstance(self.plan_steps, Exception):
+            raise self.plan_steps
+        return list(self.plan_steps)
+
+    def act(self, **kwargs: Any) -> Tuple[str, List[List[Any]]]:
+        self.act_calls += 1
+        self.last_act_kwargs = kwargs
+        return self._take(self.actions)
+
+    def evaluate(self, **kwargs: Any) -> Evaluation:
+        self.evaluate_calls += 1
+        return self._take(self.evaluations)
+
+    def reflect(self, **kwargs: Any) -> Reflection:
+        self.reflect_calls += 1
+        return self._take(self.reflections)
+
+
+def make_agent(
+    brain: Optional[FakeBrain],
+    memory: Optional[LongTermMemory] = None,
+    max_trials: int = 2,
+    max_steps: int = 3,
+) -> LangChainResearchAgent:
+    return LangChainResearchAgent(
+        tools=build_tools(),
+        memory=memory if memory is not None else LongTermMemory(),
+        brain=brain,
+        max_trials=max_trials,
+        max_steps_per_trial=max_steps,
+    )
+
+
+class ToolTests(unittest.TestCase):
+    def test_run_python_returns_result(self) -> None:
+        self.assertIn("338350", run_python("result = sum(i*i for i in range(1, 101))"))
+
+    def test_run_python_captures_stdout(self) -> None:
+        output = run_python("print('hi')\nresult = 1")
+        self.assertIn("stdout:\nhi", output)
+        self.assertIn("[Python Output] 1", output)
+
+    def test_search_docs_placeholder(self) -> None:
+        self.assertIn("向量检索", search_docs("向量检索"))
+
+    def test_schema_is_generated_from_pydantic(self) -> None:
+        tools = {tool.name: tool for tool in build_tools()}
+        self.assertEqual(set(tools), {"run_python", "search_docs", "finish"})
+        schema = tools["run_python"].args_schema.model_json_schema()
+        self.assertEqual(schema["required"], ["code"])
+        self.assertIn("code", schema["properties"])
+
+    def test_invalid_args_raise_validation_error(self) -> None:
+        tool = {tool.name: tool for tool in build_tools()}["run_python"]
+        with self.assertRaises(ValidationError):
+            tool.invoke({})
+
+
+class ConfigTests(unittest.TestCase):
+    def test_env_fallback_and_url_trim(self) -> None:
+        env = {
+            "RELAY_API_KEY": "k-1",
+            "RELAY_BASE_URL": "https://relay.example.com/",
+            "RELAY_MODEL": "deepseek-v4-flash",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = LangChainConfig().resolve()
+        self.assertEqual(cfg.api_key, "k-1")
+        self.assertEqual(cfg.base_url, "https://relay.example.com")
+        self.assertEqual(cfg.model, "deepseek-v4-flash")
+
+    def test_missing_key_raises(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(LangChainConfigError):
+                LangChainConfig().resolve()
+
+    def test_invalid_timeout_raises(self) -> None:
+        with patch.dict(os.environ, {"RELAY_API_KEY": "k"}, clear=True):
+            with self.assertRaises(LangChainConfigError):
+                LangChainConfig(timeout=0).resolve()
+
+
+class MemoryTests(unittest.TestCase):
+    def test_search_filters_by_user(self) -> None:
+        memory = LongTermMemory()
+        memory.add(MemoryItem(content="A 的方案", memory_type="fact", user_id="u_a"))
+        memory.add(MemoryItem(content="B 的方案", memory_type="fact", user_id="u_b"))
+        hits = memory.search(query="方案", user_id="u_a", top_k=5)
+        self.assertEqual([item.content for item in hits], ["A 的方案"])
+
+
+class AgentLoopTests(unittest.TestCase):
+    def test_happy_path(self) -> None:
+        brain = FakeBrain(
+            actions=[
+                ("先算一遍", [["run_python", {"code": "result = 338350"}]]),
+                ("数值有了，交答案", [["finish", {"answer": "338350"}]]),
+            ],
+            evaluations=[Evaluation(passed=True, feedback="通过", final_answer="338350")],
+        )
+        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertTrue(state.success)
+        self.assertEqual(state.trial, 1)
+        self.assertEqual(state.plan_source, "llm")
+        self.assertEqual(state.plan, ["先用 run_python 算，再核对"])
+        self.assertEqual(state.final_answer, "338350")
+        self.assertEqual([item["source"] for item in state.trajectory], ["llm", "llm"])
+        self.assertTrue(state.trajectory[0]["observation"].startswith("[Python Output]"))
+
+    def test_success_writes_fact_memory(self) -> None:
+        memory = LongTermMemory()
+        brain = FakeBrain(
+            actions=[("交答案", [["finish", {"answer": "338350"}]])],
+            evaluations=[Evaluation(passed=True, feedback="通过", final_answer="338350")],
+        )
+        make_agent(brain, memory=memory).run(user_id="u_001", goal="算平方和")
+        contents = [item.content for item in memory.search("平方和", "u_001", top_k=5)]
+        self.assertIn("338350", contents)
+
+    def test_invalid_tool_args_become_observation(self) -> None:
+        brain = FakeBrain(actions=[("参数没写全", [["run_python", {}]])])
+        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertTrue(state.trajectory[0]["observation"].startswith("[Validation]"))
+        self.assertFalse(state.llm_errors)
+
+    def test_unknown_tool_becomes_observation(self) -> None:
+        brain = FakeBrain(actions=[("乱调", [["read_file", {"path": "a.txt"}]])])
+        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertIn("未找到工具: read_file", state.trajectory[0]["observation"])
+
+    def test_duplicate_action_guard(self) -> None:
+        brain = FakeBrain(actions=[("搜一下", [["search_docs", {"query": "平方和"}]])])
+        state = make_agent(brain, max_steps=3).run(user_id="u_001", goal="算平方和")
+
+        observations = [item["observation"] for item in state.trajectory]
+        self.assertTrue(any(obs.startswith("[Guard]") for obs in observations))
+
+    def test_plan_falls_back_when_brain_raises(self) -> None:
+        brain = FakeBrain(
+            plan_steps=RuntimeError("relay down"),
+            actions=[("交答案", [["finish", {"answer": "兜底答案"}]])],
+        )
+        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertEqual(state.plan_source, "fallback")
+        self.assertEqual(len(state.plan), 3)
+        self.assertTrue(state.llm_errors[0].startswith("plan: RuntimeError"))
+
+    def test_act_error_falls_back_to_search(self) -> None:
+        brain = FakeBrain(actions=[RuntimeError("timeout")])
+        state = make_agent(brain).run(user_id="u_001", goal="给仓库补 README")
+
+        self.assertEqual(state.trajectory[0]["source"], "fallback")
+        self.assertIn("search_docs", state.trajectory[0]["action"])
+        self.assertTrue(state.llm_errors[0].startswith("react: RuntimeError"))
+
+    def test_evaluate_error_falls_back_to_rules(self) -> None:
+        brain = FakeBrain(
+            actions=[("交答案", [["finish", {"answer": "42"}]])],
+            evaluations=[RuntimeError("judge down")],
+        )
+        state = make_agent(brain).run(user_id="u_001", goal="算个答案")
+
+        self.assertTrue(state.success)
+        self.assertEqual(state.final_answer, "42")
+        self.assertTrue(any(error.startswith("evaluate:") for error in state.llm_errors))
+
+    def test_finish_without_answer_is_not_success(self) -> None:
+        brain = FakeBrain(
+            actions=[("收尾", [["finish", {"answer": ""}]])],
+            evaluations=[Evaluation(passed=False, feedback="没有给出任何数值")],
+        )
+        state = make_agent(brain, max_trials=2).run(user_id="u_001", goal="算平方和")
+
+        self.assertFalse(state.success)
+        self.assertEqual(len(state.reflections), 2)
+        self.assertIn("最大尝试次数", state.final_answer)
+
+    def test_max_trials_stops_and_keeps_last_feedback(self) -> None:
+        brain = FakeBrain(
+            actions=[("交答案", [["finish", {"answer": ""}]])],
+            evaluations=[Evaluation(passed=False, feedback="还是没答案")],
+        )
+        state = make_agent(brain, max_trials=2).run(user_id="u_001", goal="算平方和")
+
+        self.assertFalse(state.success)
+        self.assertEqual(brain.evaluate_calls, 2)
+        self.assertEqual(brain.reflect_calls, 2)
+        self.assertIn("还是没答案", state.final_answer)
+
+    def test_offline_without_brain(self) -> None:
+        state = make_agent(None).run(user_id="u_001", goal="给这个仓库补一份 README")
+
+        self.assertTrue(state.success)
+        self.assertEqual(state.plan_source, "fallback")
+        self.assertEqual(state.trajectory[0]["source"], "fallback")
+        self.assertFalse(state.llm_errors)
+
+    def test_malformed_tool_calls_fall_back(self) -> None:
+        brain = FakeBrain(actions=[("格式不对", [["只有名字"]])])
+        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertEqual(state.trajectory[0]["source"], "fallback")
+        self.assertIn("search_docs", state.trajectory[0]["action"])
+
+    def test_prompt_payload_contains_plan_and_trajectory(self) -> None:
+        brain = FakeBrain(
+            actions=[
+                ("先算", [["run_python", {"code": "result = 1"}]]),
+                ("交答案", [["finish", {"answer": "1"}]]),
+            ]
+        )
+        make_agent(brain).run(user_id="u_001", goal="算平方和")
+
+        self.assertIn("1. 先用 run_python 算，再核对", brain.last_act_kwargs["plan"])
+        self.assertIn("trial=1 step=1", brain.last_act_kwargs["trajectory"])
+
+
+class CliTests(unittest.TestCase):
+    def test_offline_json_output_is_parseable(self) -> None:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = main(["给这个仓库补一份 README", "--offline", "--json"])
+
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["success"])
+        self.assertEqual(payload["plan_source"], "fallback")
+        self.assertEqual(payload["trajectory"][0]["source"], "fallback")
+
+    def test_json_contains_state_fields(self) -> None:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            main(["--offline", "--json"])
+
+        payload = json.loads(buffer.getvalue())
+        for key in ("user_id", "goal", "plan", "trajectory", "reflections", "final_answer", "success"):
+            self.assertIn(key, payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

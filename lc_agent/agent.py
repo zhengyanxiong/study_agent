@@ -1,0 +1,439 @@
+"""Plan + ReAct + Reflexion 的 LangChain 版。
+
+和原生版的结构一一对应：
+    recall -> trial(max_trials)
+        -> plan
+        -> step(max_steps_per_trial): react -> 执行工具 -> Observation
+        -> evaluate -> 未通过则 reflect 并进入下一 trial
+
+LangChain 替掉的是模型调用、工具 schema、JSON 解析这几段；
+循环、失败分支、状态流转仍然写在这里，没有被框架收走。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Optional, Protocol, Tuple
+
+from pydantic import ValidationError
+
+from common_data import AgentState, MemoryItem
+
+from .memory import LongTermMemory
+from .schemas import Evaluation, Reflection
+
+logger = logging.getLogger(__name__)
+
+MAX_PLAN_STEPS = 6
+PROMPT_OBSERVATION_LIMIT = 300
+TRAJECTORY_LIMIT = 6
+
+
+class Brain(Protocol):
+    """四个决策点；LangChainBrain 和测试里的假实现都满足它。"""
+
+    def plan(self, *, goal: str, memories: str) -> List[str]:
+        ...
+
+    def act(
+        self,
+        *,
+        goal: str,
+        trial: int,
+        max_trials: int,
+        step: int,
+        max_steps: int,
+        plan: str,
+        trajectory: str,
+        reflections: str,
+    ) -> Tuple[str, List[List[Any]]]:
+        ...
+
+    def evaluate(
+        self,
+        *,
+        goal: str,
+        plan: str,
+        trajectory: str,
+        draft_answer: str,
+    ) -> Evaluation:
+        ...
+
+    def reflect(self, *, goal: str, feedback: str, trajectory: str) -> Reflection:
+        ...
+
+
+def _truncate(text: Any, limit: int = PROMPT_OBSERVATION_LIMIT) -> str:
+    value = str(text)
+    return value if len(value) <= limit else value[:limit] + "…（截断）"
+
+
+class LangChainResearchAgent:
+    def __init__(
+        self,
+        tools: List[Any],
+        memory: LongTermMemory,
+        brain: Optional[Brain] = None,
+        max_trials: int = 2,
+        max_steps_per_trial: int = 4,
+    ) -> None:
+        self.tools = {tool.name: tool for tool in tools}
+        self.memory = memory
+        self.brain = brain
+        self.max_trials = max_trials
+        self.max_steps_per_trial = max_steps_per_trial
+
+    # ---------- 记录与格式化 ----------
+    @staticmethod
+    def _record(state: AgentState, purpose: str, exc: Exception) -> None:
+        message = f"{purpose}: {type(exc).__name__}: {exc}"
+        state.llm_errors.append(message)
+        logger.warning("LLM 调用异常，已降级：%s", _truncate(message, 200))
+
+    @staticmethod
+    def _current_trial_items(state: AgentState) -> List[Dict[str, str]]:
+        return [item for item in state.trajectory if item.get("trial") == str(state.trial)]
+
+    def _format_plan(self, state: AgentState) -> str:
+        if not state.plan:
+            return "（无计划）"
+        return "\n".join(f"{index}. {step}" for index, step in enumerate(state.plan, start=1))
+
+    def _format_trajectory(self, state: AgentState, limit: int = TRAJECTORY_LIMIT) -> str:
+        items = self._current_trial_items(state)
+        if not items:
+            return "（尚无执行记录）"
+        lines = []
+        for item in items[-limit:]:
+            lines.append(
+                f"- trial={item.get('trial')} step={item.get('step')} "
+                f"thought={_truncate(item.get('thought', ''), 160)} | "
+                f"action={_truncate(item.get('action', ''), 160)} | "
+                f"observation={_truncate(item.get('observation', ''))}"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_memories(recalled: List[MemoryItem]) -> str:
+        if not recalled:
+            return "（无相关历史记忆）"
+        return "\n".join(f"- [{item.memory_type}] {item.content}" for item in recalled)
+
+    @staticmethod
+    def _format_reflections(state: AgentState) -> str:
+        if not state.reflections:
+            return "（无）"
+        return "\n".join(f"- {item}" for item in state.reflections[-2:])
+
+    # ---------- 1) Plan ----------
+    def _plan(self, state: AgentState, recalled: List[MemoryItem]) -> List[str]:
+        steps: List[str] = []
+        if self.brain is not None:
+            try:
+                steps = self.brain.plan(goal=state.goal, memories=self._format_memories(recalled))
+            except Exception as exc:  # noqa: BLE001 - 兜底优先，不让模型层打断控制流
+                self._record(state, "plan", exc)
+
+        steps = [str(step).strip() for step in steps if str(step).strip()]
+        if steps:
+            state.plan_source = "llm"
+            state.plan = steps[:MAX_PLAN_STEPS]
+            logger.info("计划生成成功（LLM，%d 步）：%s", len(state.plan), state.plan)
+            return state.plan
+
+        mem_hint = f"（已参考 {len(recalled)} 条历史记忆）" if recalled else ""
+        state.plan_source = "fallback"
+        state.plan = [
+            f"收集与目标相关的资料或上下文{mem_hint}",
+            "执行核心分析或代码验证",
+            "整合结论并检查是否满足目标",
+        ]
+        logger.info("计划使用本地兜底（%d 步）", len(state.plan))
+        return state.plan
+
+    # ---------- 2) ReAct ----------
+    def _fallback_action(self, state: AgentState) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if not self._current_trial_items(state) and "search_docs" in self.tools:
+            return "search_docs", {"query": state.goal}
+        return None
+
+    def _react_step(
+        self,
+        state: AgentState,
+        step_index: int,
+    ) -> Tuple[str, Optional[Tuple[str, Dict[str, Any]]], str]:
+        thought = ""
+        calls: List[Any] = []
+        if self.brain is not None:
+            try:
+                thought, calls = self.brain.act(
+                    goal=state.goal,
+                    trial=state.trial,
+                    max_trials=self.max_trials,
+                    step=step_index,
+                    max_steps=self.max_steps_per_trial,
+                    plan=self._format_plan(state),
+                    trajectory=self._format_trajectory(state),
+                    reflections=self._format_reflections(state),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._record(state, "react", exc)
+
+        if calls:
+            first = calls[0]
+            if isinstance(first, (list, tuple)) and len(first) == 2:
+                tool_name = str(first[0]).strip()
+                tool_args = dict(first[1]) if isinstance(first[1], dict) else {}
+                if tool_name:
+                    if len(calls) > 1:
+                        logger.warning(
+                            "模型一次返回 %d 个工具调用，只执行第一个：%s",
+                            len(calls),
+                            tool_name,
+                        )
+                    logger.info(
+                        "ReAct 决策（LLM）trial=%d step=%d tool=%s",
+                        state.trial,
+                        step_index,
+                        tool_name,
+                    )
+                    return thought.strip() or "（模型未给出思考）", (tool_name, tool_args), "llm"
+
+        action = self._fallback_action(state)
+        if action is None:
+            logger.info("LLM 不可用且无兜底动作，本轮提前结束")
+            return "（兜底）没有可执行的下一步动作。", None, "fallback"
+
+        logger.info("ReAct 决策使用本地兜底：tool=%s", action[0])
+        return f"（兜底）先调用 {action[0]} 获取基础信息。", action, "fallback"
+
+    # ---------- 3) 工具执行 ----------
+    def _execute_action(
+        self,
+        state: AgentState,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+    ) -> Tuple[str, bool]:
+        if tool_name == "finish":
+            answer = str(tool_args.get("answer", "")).strip()
+            state.draft_answer = answer or None
+            if answer:
+                observation = f"[Finish] 已提交草稿答案（{len(answer)} 字符），内容见最终输出。"
+            else:
+                observation = "[Finish] 模型判断可以结束，但未给出答案。"
+            logger.info("模型请求结束本轮：draft_answer=%s", bool(answer))
+            return observation, True
+
+        tool = self.tools.get(tool_name)
+        if tool is None:
+            return f"[Error] 未找到工具: {tool_name}", False
+
+        try:
+            observation = tool.invoke(tool_args)
+        except ValidationError as exc:
+            # 参数不合法时不执行工具，把错误作为 Observation 回灌，下一轮还有机会改
+            return f"[Validation] 工具参数不符合 Schema: {_truncate(exc, 200)}", False
+        except Exception as exc:  # noqa: BLE001
+            return f"[Tool Error - {tool_name}] {type(exc).__name__}: {exc}", False
+
+        observation = str(observation)
+        logger.info(
+            "工具执行完成 tool=%s observation=%s",
+            tool_name,
+            _truncate(observation, 120),
+        )
+        return observation, False
+
+    # ---------- 4) 单轮步骤循环 ----------
+    def _run_trial_steps(self, state: AgentState) -> None:
+        seen_actions: set = set()
+
+        for step_index in range(1, self.max_steps_per_trial + 1):
+            state.current_step_idx = step_index
+            thought, action, source = self._react_step(state, step_index)
+
+            if action is None:
+                state.trajectory.append(
+                    {
+                        "trial": str(state.trial),
+                        "step": str(step_index),
+                        "source": source,
+                        "thought": thought,
+                        "action": "None",
+                        "observation": "无动作可执行，结束本轮。",
+                    }
+                )
+                break
+
+            tool_name, tool_args = action
+            signature = json.dumps(
+                {"tool": tool_name, "args": tool_args},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            if signature in seen_actions:
+                state.trajectory.append(
+                    {
+                        "trial": str(state.trial),
+                        "step": str(step_index),
+                        "source": source,
+                        "thought": thought,
+                        "action": signature,
+                        "observation": "[Guard] 检测到重复动作，提前结束本轮以避免空转。",
+                    }
+                )
+                logger.warning("检测到重复动作，提前结束 trial=%d", state.trial)
+                break
+            seen_actions.add(signature)
+
+            observation, should_finish = self._execute_action(state, tool_name, tool_args)
+            state.trajectory.append(
+                {
+                    "trial": str(state.trial),
+                    "step": str(step_index),
+                    "source": source,
+                    "thought": thought,
+                    "action": json.dumps([tool_name, tool_args], ensure_ascii=False),
+                    "observation": observation,
+                }
+            )
+            if should_finish:
+                break
+
+    # ---------- 5) Evaluate ----------
+    @staticmethod
+    def _observation_is_usable(observation: str) -> bool:
+        blocked_prefixes = ("[Error", "[Tool Error", "[Validation", "[Guard", "[Finish")
+        text = observation.strip()
+        if not text or text.startswith(blocked_prefixes):
+            return False
+        return not text.startswith("无动作可执行")
+
+    def _fallback_evaluate(self, state: AgentState) -> Tuple[bool, str]:
+        current_items = self._current_trial_items(state)
+        if not current_items:
+            return False, "尚未执行任何有效步骤，缺少结果依据。"
+        if state.draft_answer:
+            return True, "本地兜底评估：模型已给出草稿答案，且轨迹可追溯。"
+        for item in reversed(current_items):
+            if self._observation_is_usable(item.get("observation", "")):
+                return True, "本地兜底评估：已获得有效工具观察，且轨迹可追溯。"
+        return False, "本地兜底评估：所有工具调用均失败或没有产生可用观察。"
+
+    def _evaluate(self, state: AgentState) -> Tuple[bool, str, Optional[str]]:
+        if self.brain is not None:
+            try:
+                result = self.brain.evaluate(
+                    goal=state.goal,
+                    plan=self._format_plan(state),
+                    trajectory=self._format_trajectory(state, limit=10),
+                    draft_answer=state.draft_answer or "（无）",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._record(state, "evaluate", exc)
+            else:
+                passed = bool(result.passed)
+                feedback = result.feedback.strip() or (
+                    "模型判定通过。" if passed else "模型判定未通过，但未给出原因。"
+                )
+                final_answer = result.final_answer.strip() or state.draft_answer
+                logger.info("评估（LLM）passed=%s feedback=%s", passed, _truncate(feedback, 160))
+                return passed, feedback, final_answer
+
+        passed, feedback = self._fallback_evaluate(state)
+        logger.info("评估使用本地兜底：passed=%s feedback=%s", passed, feedback)
+        return passed, feedback, state.draft_answer
+
+    # ---------- 6) Reflexion ----------
+    def _reflect(self, state: AgentState, feedback: str) -> str:
+        reflection = ""
+        if self.brain is not None:
+            try:
+                result = self.brain.reflect(
+                    goal=state.goal,
+                    feedback=feedback,
+                    trajectory=self._format_trajectory(state, limit=10),
+                )
+                reflection = result.reflection.strip()
+            except Exception as exc:  # noqa: BLE001
+                self._record(state, "reflect", exc)
+
+        if not reflection:
+            reflection = (
+                f"针对目标「{state.goal}」，上次尝试未通过原因：{feedback}。"
+                "下次需先验证输入边界，并在每个工具调用后检查观察是否真的推进了目标。"
+            )
+            logger.info("反思使用本地兜底：%s", _truncate(reflection, 200))
+        else:
+            logger.info("反思（LLM）：%s", _truncate(reflection, 200))
+
+        state.reflections.append(reflection)
+        self.memory.add(
+            MemoryItem(
+                content=reflection,
+                memory_type="reflection",
+                user_id=state.user_id,
+                metadata={"goal": state.goal, "trial": state.trial},
+            )
+        )
+        return reflection
+
+    # ---------- 7) 主循环 ----------
+    @staticmethod
+    def _compose_final_answer(state: AgentState, final_answer: Optional[str]) -> str:
+        if final_answer and final_answer.strip():
+            return final_answer.strip()
+        if state.draft_answer and state.draft_answer.strip():
+            return state.draft_answer.strip()
+        for item in reversed(state.trajectory):
+            observation = item.get("observation", "")
+            if LangChainResearchAgent._observation_is_usable(observation):
+                return f"已完成任务「{state.goal}」。关键观察：{observation}"
+        return f"已完成任务「{state.goal}」，但没有产生可展示的观察结果。"
+
+    def run(self, user_id: str, goal: str) -> AgentState:
+        recalled = self.memory.search(query=goal, user_id=user_id, top_k=3)
+        state = AgentState(user_id=user_id, goal=goal)
+        logger.info(
+            "任务开始 user_id=%s goal=%s recalled=%d brain=%s",
+            user_id,
+            goal,
+            len(recalled),
+            "on" if self.brain is not None else "off",
+        )
+
+        last_feedback = ""
+        for trial in range(1, self.max_trials + 1):
+            state.trial = trial
+            state.draft_answer = None
+            logger.info("trial %d/%d 开始", trial, self.max_trials)
+
+            self._plan(state, recalled)
+            self._run_trial_steps(state)
+
+            passed, feedback, final_answer = self._evaluate(state)
+            last_feedback = feedback
+            if passed:
+                state.final_answer = self._compose_final_answer(state, final_answer)
+                state.success = True
+                logger.info("trial %d 通过评估，任务完成", trial)
+                self.memory.add(
+                    MemoryItem(
+                        content=state.final_answer,
+                        memory_type="fact",
+                        user_id=user_id,
+                        metadata={"goal": goal, "trial": trial},
+                    )
+                )
+                return state
+
+            self._reflect(state, feedback)
+
+        state.final_answer = (
+            f"已达到最大尝试次数（{self.max_trials} 次），仍未完全通过评估。"
+            f"最后一次反馈：{last_feedback}"
+        )
+        state.success = False
+        logger.warning("达到最大尝试次数，任务未通过评估")
+        return state
