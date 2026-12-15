@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import io
+from functools import partial
 from typing import Any, Dict, List
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
+
+from llama_agent.llama import SearchDocsArgs, search_docs
 
 
 class RunPythonArgs(BaseModel):
@@ -18,17 +21,8 @@ class RunPythonArgs(BaseModel):
     )
 
 
-class SearchDocsArgs(BaseModel):
-    query: str = Field(..., min_length=1, description="检索关键词")
-
-
 class FinishArgs(BaseModel):
     answer: str = Field(default="", description="最终答案；信息不足时不要调用这个工具")
-
-
-def search_docs(query: str) -> str:
-    # 占位实现：后续换成真实检索组件（向量库 / 搜索 API）
-    return f"[Docs Result] 检索关键词 '{query}'：建议先明确边界条件、对比扩展性与维护成本。"
 
 
 def run_python(code: str) -> str:
@@ -52,7 +46,7 @@ def finish(answer: str = "") -> str:
     return "[Finish] 已提交最终答案。"
 
 
-def build_tools() -> List[BaseTool]:
+def build_tools(*, offline: bool = False) -> List[BaseTool]:
     """三个工具：检索、执行代码、结束。
 
     finish 也做成工具，是为了让模型用同一个动作空间表达「可以收尾了」，
@@ -60,9 +54,9 @@ def build_tools() -> List[BaseTool]:
     """
     return [
         StructuredTool.from_function(
-            func=search_docs,
+            func=partial(search_docs, offline=True) if offline else search_docs,
             name="search_docs",
-            description="检索技术文档与方案说明，适合调研与选型分析。",
+            description="检索任务队列、上下文记忆和向量检索知识库，可按模块和文档类型筛选规范或故障复盘。",
             args_schema=SearchDocsArgs,
         ),
         StructuredTool.from_function(

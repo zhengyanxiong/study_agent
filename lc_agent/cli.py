@@ -120,7 +120,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("[Warn] 本次将使用本地兜底流程。", file=sys.stderr)
 
     agent = LangChainResearchAgent(
-        tools=build_tools(),
+        tools=build_tools(offline=brain is None),
         memory=build_default_memory(),
         brain=brain,
         max_trials=args.max_trials,

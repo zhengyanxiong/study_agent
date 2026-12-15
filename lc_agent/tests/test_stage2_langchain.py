@@ -22,7 +22,8 @@ from lc_agent.cli import main
 from lc_agent.config import LangChainConfig, LangChainConfigError
 from lc_agent.memory import LongTermMemory
 from lc_agent.schemas import Evaluation, Reflection
-from lc_agent.tools import build_tools, run_python, search_docs
+from lc_agent.tools import build_tools, run_python
+from llama_agent import llama
 
 
 class FakeBrain:
@@ -86,7 +87,7 @@ def make_agent(
     max_steps: int = 3,
 ) -> LangChainResearchAgent:
     return LangChainResearchAgent(
-        tools=build_tools(),
+        tools=build_tools(offline=True),
         memory=memory if memory is not None else LongTermMemory(),
         brain=brain,
         max_trials=max_trials,
@@ -95,6 +96,36 @@ def make_agent(
 
 
 class ToolTests(unittest.TestCase):
+    def test_search_logs(self) -> None:
+        llama._get_index.cache_clear()
+        self.addCleanup(llama._get_index.cache_clear)
+        with self.assertLogs(llama.logger, level="INFO") as logs:
+            llama.search_docs("INC-204", module="queue", offline=True)
+            llama.search_docs("INC-999", offline=True)
+            with patch.object(llama, "VectorStoreIndex", side_effect=RuntimeError("private")):
+                llama._get_index.cache_clear()
+                llama.search_docs("INC-204", offline=True)
+        trace = "\n".join(logs.output)
+        for event in (
+            "index.build.complete", "cache=miss", "cache=hit", "search.hit rank=1",
+            "search.complete matches=0", "search.failed stage=index error=RuntimeError",
+        ):
+            self.assertIn(event, trace)
+        self.assertNotIn("INC-204", trace)
+        self.assertNotIn("private", trace)
+
+    def test_offline_index_is_lazy_and_reused(self) -> None:
+        llama._get_index.cache_clear()
+        self.addCleanup(llama._get_index.cache_clear)
+        with patch("llama_agent.llama.OpenAIEmbedding") as remote:
+            tool = {t.name: t for t in build_tools(offline=True)}["search_docs"]
+            self.assertEqual(llama._get_index.cache_info().currsize, 0)
+            args = {"query": "上下文", "module": "memory"}
+            self.assertEqual(len(tool.invoke(args).splitlines()), 2)
+            self.assertNotIn("INC-305", tool.invoke({**args, "doc_type": "spec"}))
+            self.assertEqual(llama._get_index.cache_info().hits, 1)
+            remote.assert_not_called()
+
     def test_run_python_returns_result(self) -> None:
         self.assertIn("338350", run_python("result = sum(i*i for i in range(1, 101))"))
 
@@ -103,8 +134,30 @@ class ToolTests(unittest.TestCase):
         self.assertIn("stdout:\nhi", output)
         self.assertIn("[Python Output] 1", output)
 
-    def test_search_docs_placeholder(self) -> None:
-        self.assertIn("向量检索", search_docs("向量检索"))
+    def test_search_docs_by_topic_and_type(self) -> None:
+        tool = {t.name: t for t in build_tools(offline=True)}["search_docs"]
+        for module, query, incident, spec_query in [
+            ("queue", "重复消费", "INC-204", "任务队列"),
+            ("memory", "上下文溢出", "INC-305", "上下文窗口"),
+            ("retrieval", "向量维度", "INC-406", "向量检索"),
+        ]:
+            with self.subTest(module=module):
+                self.assertIn(incident, tool.invoke({"query": query}).splitlines()[0])
+                args = {"query": query, "module": module}
+                result = tool.invoke({**args, "doc_type": "postmortem"})
+                self.assertIn(incident, result)
+                self.assertEqual(len(result.splitlines()), 1)
+                spec = tool.invoke({"query": spec_query, "module": module, "doc_type": "spec"})
+                self.assertIn(spec_query, spec)
+                self.assertIn(module, spec)
+                self.assertNotIn("INC-", spec)
+        self.assertIn("未检索到", tool.invoke({"query": "INC-999"}))
+        self.assertIn("未检索到", tool.invoke({"query": "INC-204", "module": "memory"}))
+        self.assertEqual(len(tool.invoke({"query": "INC-204"}).splitlines()), 1)
+        with self.assertRaises(ValidationError):
+            tool.invoke({"query": "故障", "module": "unknown"})
+        with self.assertRaises(ValidationError):
+            tool.invoke({"query": ""})
 
     def test_schema_is_generated_from_pydantic(self) -> None:
         tools = {tool.name: tool for tool in build_tools()}
@@ -153,6 +206,13 @@ class MemoryTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_search_evidence_reaches_agent(self) -> None:
+        args = {"query": "重复消费", "module": "queue", "doc_type": "postmortem"}
+        brain = FakeBrain(actions=[("查复盘", [["search_docs", args]])])
+        state = make_agent(brain, max_steps=1).run(user_id="u_001", goal="排查重复消费")
+        self.assertIn("INC-204", state.trajectory[0]["observation"])
+        self.assertIn("幂等", state.trajectory[0]["observation"])
+
     def test_happy_path(self) -> None:
         brain = FakeBrain(
             actions=[
