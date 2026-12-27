@@ -1,13 +1,13 @@
 # 对比 LangChain 的多轮执行
 
-在仓库根目录运行。单次查询用 `--trace` 开启记录，批跑自动开启。下面的命令限定为知识库检索和提交答案。
+在仓库根目录运行。单次查询用 `--trace` 开启记录，批跑自动开启。批跑示例开放完整工具集。
 
 ```bash
 python -m lc_agent '重启后为什么重复消费？' --docs-only --trace --verbose
-python -m lc_agent --cases lc_agent/cases.json --docs-only --json
+python -m lc_agent --cases lc_agent/cases.json --model deepseek-flash --json
 ```
 
-在线运行使用现有模型配置，会产生调用费用。加 `--offline` 可先验证本地检索和断言，此时没有聊天或远程嵌入请求，`calls` 为空。去掉 `--docs-only` 可测试通用 Agent，它能用 `run_python` 在本机执行代码，仅在受控环境中使用。
+在线运行使用现有模型配置，会产生调用费用。加 `--offline` 可先验证本地检索和断言，此时没有聊天或远程嵌入请求，`calls` 为空。通用 Agent 能用 `run_python` 在本机执行代码，仅在受控环境中使用。
 
 ## 添加用例
 
@@ -35,3 +35,10 @@ python -m lc_agent --cases lc_agent/cases.json --docs-only --json
 - `state.draft_answer` 是最后一轮草稿，`state.final_answer` 是交付文本。模型实际收到的上下文仍受 Agent 的裁剪规则约束。
 
 记录不包含 HTTP 请求头。已忽略输出目录并遮盖已配置的常用密钥，但提示词、文档、工具参数、模型回复和向量仍可能敏感或占用大量磁盘，分享前请检查并按需清理。
+
+## 比较 KV Cache
+
+每条用例的 `summary.kv_cache` 同时写入批次的 `summary.json`。以 `all_chat` 看全部聊天调用，以 `react_step` 单独看连续决策。嵌入请求不计入。服务返回的 `prompt_tokens_details.cached_tokens` 优先，缺失时读取 `prompt_cache_hit_tokens`。
+
+- `requests` 包含重试。只有报告了有效缓存计数的 `measured` 次请求参与 token 汇总。没有可计算的输入时 `hit_rate` 为 null，明确报告零命中时为 0。
+- 跨用例用总 cached_tokens 除以总 prompt_tokens。一起对照 uncached_tokens、检索次数和验收结果，避免把任务路径变化当作缓存收益。仅凭缓存命中无法确定命中了哪段文本。

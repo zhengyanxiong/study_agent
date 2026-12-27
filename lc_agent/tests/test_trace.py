@@ -106,3 +106,39 @@ class TraceTests(unittest.TestCase):
             self.assertEqual(main(["--cases", str(cases), "--docs-only", "--offline"]), 1)
         results = json.loads(next(self.root.glob("*/summary.json")).read_text())
         self.assertEqual([r["passed"] for r in results], [False, True, True, True])
+
+    def test_cache_weighted_by_reported_chat_tokens(self):
+        from lc_agent.cases import cache_stats
+
+        def chat(tokens, **usage):
+            return dict(kind="chat", output=dict(usage=dict(prompt_tokens=tokens, **usage)))
+
+        calls = [
+            chat(100, prompt_tokens_details={"cached_tokens": 0}),
+            chat(900, prompt_cache_hit_tokens=500),
+            chat(300), chat(10, prompt_cache_hit_tokens=11),
+            dict(kind="chat", output="bad JSON"), dict(kind="chat", error="ReadTimeout"),
+            dict(kind="embedding", output=dict(usage=dict(prompt_tokens=20, prompt_cache_hit_tokens=10))),
+        ]
+        self.assertEqual(cache_stats(calls), dict(requests=6, measured=2, prompt_tokens=1000,
+                                                cached_tokens=500, uncached_tokens=500, hit_rate=0.5))
+        self.assertIsNone(cache_stats(calls[2:])["hit_rate"])
+        self.assertIsNone(cache_stats([])["hit_rate"])
+
+    def test_react_preserves_prefix_through_previous_observations(self):
+        from lc_agent.prompts import ACT_PROMPT
+
+        def render(step, history):
+            messages = ACT_PROMPT.format_messages(
+                goal="查复盘", plan="查看规范和故障", reflections="先看规范",
+                trial=1, max_trials=2, step=step, max_steps=4, trajectory=history,
+            )
+            return messages[-1].content
+
+        previous = render(2, "规范记录")
+        current = render(3, "规范记录\n复盘记录")
+        prefix = previous[:previous.index("规范记录") + len("规范记录")]
+        self.assertIn("查看规范和故障", prefix)
+        self.assertIn("先看规范", prefix)
+        self.assertTrue(current.startswith(prefix))
+        self.assertIn("3/4", current)

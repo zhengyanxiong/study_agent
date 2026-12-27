@@ -26,6 +26,32 @@ def load_cases(path: Path) -> list[Case]:
     return cases
 
 
+def cache_stats(calls):
+    """按服务端上报的输入 token 加权，缺少缓存计数的请求不进入分母。"""
+    requests = measured = tokens = hits = 0
+    for call in calls:
+        if call.get("kind") != "chat":
+            continue
+        requests += 1
+        output = call.get("output")
+        usage = output.get("usage") if isinstance(output, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        total = usage.get("prompt_tokens")
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        if cached is None:
+            cached = usage.get("prompt_cache_hit_tokens")
+        if type(total) is not int or type(cached) is not int or not 0 <= cached <= total:
+            continue
+        measured += 1
+        tokens += total
+        hits += cached
+    return dict(requests=requests, measured=measured, prompt_tokens=tokens,
+                cached_tokens=hits, uncached_tokens=tokens - hits,
+                hit_rate=round(hits / tokens, 6) if tokens else None)
+
+
 def check_case(case, state, calls):
     searches = [item for item in state.trajectory if item.get("tool") == "search_docs"]
     docs = set()
@@ -46,4 +72,6 @@ def check_case(case, state, calls):
             failures.append(f"答案缺少 {word}")
     return dict(id=case.id, passed=not failures, failures=failures, status=state.status,
                 trials=state.trial, searches=len(searches), documents=sorted(docs),
-                requests=dict(Counter(c["kind"] for c in calls)))
+                requests=dict(Counter(c["kind"] for c in calls)),
+                kv_cache=dict(all_chat=cache_stats(calls),
+                              react_step=cache_stats(c for c in calls if c.get("stage") == "react_step")))
