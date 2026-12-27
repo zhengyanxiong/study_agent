@@ -142,3 +142,32 @@ class TraceTests(unittest.TestCase):
         self.assertIn("先看规范", prefix)
         self.assertTrue(current.startswith(prefix))
         self.assertIn("3/4", current)
+
+    def test_protocol_recovery_keeps_tools_and_forces_last_step(self):
+        messages = iter([
+            {"content": '{"steps":["查复盘","提交"]}'},
+            self.tool_call("search_docs", {"query": "INC-204"}),
+            {"content": "准备提交"},
+            self.tool_call("finish", {"answer": "INC-204"}),
+            {"content": '{"passed":true,"feedback":"通过","final_answer":"INC-204"}'},
+        ])
+
+        def respond(request):
+            msg = next(messages)
+            reason = "tool_calls" if "tool_calls" in msg else "stop"
+            return httpx.Response(200, json=dict(
+                id="demo", created=1, model="test", object="chat.completion",
+                choices=[dict(index=0, message=dict(role="assistant", **msg), finish_reason=reason)]))
+
+        with patch.object(httpx.HTTPTransport, "handle_request", side_effect=respond), redirect_stdout(io.StringIO()):
+            code = main(["查 INC-204", "--max-steps", "3", "--trace", "--json"])
+        data = json.loads(next(self.root.glob("*/single.json")).read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(data["state"]["trial"], 1)
+        self.assertEqual(data["summary"]["searches"], 1)
+        first, second, last = [c["input"] for c in data["calls"] if c["stage"] == "react_step"]
+        self.assertEqual([first["tool_choice"], second["tool_choice"]], ["required", "required"])
+        self.assertEqual(last["tool_choice"]["function"]["name"], "finish")
+        self.assertEqual(last["tools"], first["tools"])
+        self.assertEqual(len(last["tools"]), 3)
+        self.assertIn("[Protocol]", last["messages"][-1]["content"])

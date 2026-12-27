@@ -52,11 +52,14 @@ class LangChainBrain:
         self.reflect_chain = (
             REFLECT_PROMPT | self.model.with_structured_output(Reflection).with_retry(**retry)
         )
-        self.action_chain = ACT_PROMPT | self.model.bind_tools(self.tools, parallel_tool_calls=False).with_retry(**retry)
+        self.action_chain = ACT_PROMPT | self.model.bind_tools(
+            self.tools, tool_choice="required", parallel_tool_calls=False
+        ).with_retry(**retry)
         self.finish_chain = None
-        if {tool.name for tool in self.tools} == {"search_docs", "finish"}:
-            finish = next(tool for tool in self.tools if tool.name == "finish")
-            self.finish_chain = ACT_PROMPT | self.model.bind_tools([finish], tool_choice="finish").with_retry(**retry)
+        if any(tool.name == "finish" for tool in self.tools):
+            self.finish_chain = ACT_PROMPT | self.model.bind_tools(
+                self.tools, tool_choice="finish", parallel_tool_calls=False
+            ).with_retry(**retry)
 
     def plan(self, *, goal: str, memories: str) -> List[str]:
         result: Plan = self.plan_chain.invoke({"goal": goal, "memories": memories})
@@ -73,10 +76,12 @@ class LangChainBrain:
         plan: str,
         trajectory: str,
         reflections: str,
+        force_finish: bool = False,
     ) -> Tuple[str, List[List[Any]]]:
         chain = self.action_chain
-        if self.finish_chain is not None and step > 1 and (
-            step == max_steps or "[Guard] 本次检索无新增文档" in trajectory
+        if self.finish_chain is not None and (
+            force_finish or step == max_steps
+            or (len(self.tools) == 2 and step > 1 and "[Guard] 本次检索无新增文档" in trajectory)
         ):
             chain = self.finish_chain
         message = chain.invoke(

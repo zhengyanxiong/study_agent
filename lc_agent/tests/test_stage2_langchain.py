@@ -210,8 +210,8 @@ class MemoryTests(unittest.TestCase):
 class AgentLoopTests(unittest.TestCase):
     def test_search_evidence_reaches_agent(self) -> None:
         args = {"query": "重复消费", "module": "queue", "doc_type": "postmortem"}
-        brain = FakeBrain(actions=[("查复盘", [["search_docs", args]])])
-        state = make_agent(brain, max_steps=1).run(user_id="u_001", goal="排查重复消费")
+        brain = FakeBrain(actions=[("查复盘", [["search_docs", args]]), ("提交", [["finish", {"answer": "INC-204"}]])])
+        state = make_agent(brain, max_steps=2).run(user_id="u_001", goal="排查重复消费")
         self.assertIn("INC-204", state.trajectory[0]["observation"])
         self.assertIn("幂等", state.trajectory[0]["observation"])
 
@@ -324,12 +324,37 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(state.trajectory[0]["source"], "fallback")
         self.assertFalse(state.llm_errors)
 
-    def test_malformed_tool_calls_fall_back(self) -> None:
-        brain = FakeBrain(actions=[("格式不对", [["只有名字"]])])
-        state = make_agent(brain).run(user_id="u_001", goal="算平方和")
+    def test_protocol_correction_preserves_evidence_without_new_trial(self):
+        for invalid in [("继续查", []), ("", []), ("格式不对", [["只有名字"]]),
+                        ("提交", [["finish", {"answer": "  "}]]), ("", [["finish", {"answer": None}]])]:
+            with self.subTest(invalid=invalid):
+                brain = FakeBrain(actions=[
+                    ("查", [["search_docs", {"query": "INC-204"}]]),
+                    invalid,
+                    ("提交", [["finish", {"answer": "INC-204"}]]),
+                ])
+                state = make_agent(brain, max_steps=4).run("u", "查复盘")
+                self.assertTrue(state.success)
+                self.assertEqual(state.trial, 1)
+                self.assertEqual([t["source"] for t in state.trajectory], ["llm", "protocol", "llm"])
+                self.assertIn("INC-204", brain.last_act_kwargs["trajectory"])
+                self.assertIn("[Protocol]", brain.last_act_kwargs["trajectory"])
+                self.assertFalse(state.llm_errors)
 
-        self.assertEqual(state.trajectory[0]["source"], "fallback")
-        self.assertIn("search_docs", state.trajectory[0]["action"])
+    def test_protocol_retries_bounded_and_wrong_tool_not_executed(self):
+        brain = FakeBrain(actions=[("", []), ("", []), ("再查", [["search_docs", {"query": "INC-204"}]])])
+        state = make_agent(brain, max_trials=1, max_steps=6).run("u", "查复盘")
+        self.assertEqual(brain.act_calls, 3)
+        self.assertTrue(brain.last_act_kwargs["force_finish"])
+        self.assertFalse(state.success)
+        self.assertTrue(all(t["source"] == "protocol" for t in state.trajectory))
+
+    def test_last_step_requires_finish_even_with_all_tools(self):
+        brain = FakeBrain(actions=[("查询", [["search_docs", {"query": "INC-204"}]])])
+        state = make_agent(brain, max_trials=1, max_steps=1).run("u", "查复盘")
+        self.assertTrue(brain.last_act_kwargs["force_finish"])
+        self.assertFalse(state.success)
+        self.assertEqual(state.trajectory[0]["source"], "protocol")
 
     def test_prompt_payload_contains_plan_and_trajectory(self) -> None:
         brain = FakeBrain(

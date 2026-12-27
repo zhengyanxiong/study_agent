@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 MAX_PLAN_STEPS = 6
 PROMPT_OBSERVATION_LIMIT = 1200
 TRAJECTORY_LIMIT = 6
+EMPTY_FINISH = "finish 必须提供非空 answer"
 
 
 @dataclass
@@ -55,6 +56,7 @@ class Brain(Protocol):
         plan: str,
         trajectory: str,
         reflections: str,
+        force_finish: bool = False,
     ) -> Tuple[str, List[List[Any]]]:
         ...
 
@@ -173,14 +175,33 @@ class LangChainResearchAgent:
             return "search_docs", {"query": state.goal}
         return None
 
+    @staticmethod
+    def _protocol_error(calls, thought: str, force_finish: bool) -> Optional[str]:
+        if not calls:
+            return "没有工具调用" if thought else "模型返回空响应"
+        if len(calls) != 1:
+            return "一次只能调用一个工具"
+        call = calls[0]
+        if not isinstance(call, (list, tuple)) or len(call) != 2:
+            return "工具调用格式错误"
+        name, args = call
+        if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
+            return "工具调用格式错误"
+        if force_finish and name.strip() != "finish":
+            return "提交阶段只能调用 finish"
+        if name.strip() == "finish":
+            answer = args.get("answer")
+            if not isinstance(answer, str) or not answer.strip():
+                return EMPTY_FINISH
+        return None
+
     @stage
     def _react_step(
         self,
         state: AgentState,
         step_index: int,
+        force_finish: bool = False,
     ) -> Tuple[str, Optional[Tuple[str, Dict[str, Any]]], str]:
-        thought = ""
-        calls: List[Any] = []
         if self.brain is not None:
             try:
                 thought, calls = self.brain.act(
@@ -192,36 +213,23 @@ class LangChainResearchAgent:
                     plan=self._format_plan(state),
                     trajectory=self._format_trajectory(state),
                     reflections=self._format_reflections(state),
+                    force_finish=force_finish,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._record(state, "react", exc)
+            else:
+                error = self._protocol_error(calls, thought, force_finish)
+                if error:
+                    logger.warning("ReAct 协议错误 trial=%d step=%d %s", state.trial, step_index, error)
+                    return error, None, "protocol"
+                name, args = calls[0]
+                logger.info("ReAct 决策（LLM）trial=%d step=%d tool=%s", state.trial, step_index, name)
+                return thought.strip(), (name.strip(), args), "llm"
 
-        if calls:
-            first = calls[0]
-            if isinstance(first, (list, tuple)) and len(first) == 2:
-                tool_name = str(first[0]).strip()
-                tool_args = dict(first[1]) if isinstance(first[1], dict) else {}
-                if tool_name:
-                    if len(calls) > 1:
-                        logger.warning(
-                            "模型一次返回 %d 个工具调用，只执行第一个：%s",
-                            len(calls),
-                            tool_name,
-                        )
-                    logger.info(
-                        "ReAct 决策（LLM）trial=%d step=%d tool=%s",
-                        state.trial,
-                        step_index,
-                        tool_name,
-                    )
-                    return thought.strip() or "（模型未给出思考）", (tool_name, tool_args), "llm"
-
-        action = self._fallback_action(state)
+        # 离线和请求异常保留原有降级路径。提交阶段不能退回检索。
+        action = None if force_finish else self._fallback_action(state)
         if action is None:
-            logger.info("LLM 不可用且无兜底动作，本轮提前结束")
             return "（兜底）没有可执行的下一步动作。", None, "fallback"
-
-        logger.info("ReAct 决策使用本地兜底：tool=%s", action[0])
         return f"（兜底）先调用 {action[0]} 获取基础信息。", action, "fallback"
 
     # ---------- 3) 工具执行 ----------
@@ -266,10 +274,34 @@ class LangChainResearchAgent:
     def _run_trial_steps(self, state: AgentState) -> None:
         seen_actions: set = set()
         seen_docs: set[str] = set()
+        correcting = False
+        force_finish = False
 
         for step_index in range(1, self.max_steps_per_trial + 1):
             state.current_step_idx = step_index
-            thought, action, source = self._react_step(state, step_index)
+            if self.brain is not None and "finish" in self.tools and step_index == self.max_steps_per_trial:
+                force_finish = True
+            thought, action, source = self._react_step(state, step_index, force_finish)
+
+            if source == "protocol":
+                # 纠正占用下一步预算。连续失败后只允许提交，禁止重复执行工具。
+                exhausted = force_finish or step_index == self.max_steps_per_trial
+                force_finish = "finish" in self.tools and (correcting or thought == EMPTY_FINISH)
+                correcting = True
+                if exhausted:
+                    hint = "协议纠正失败，本轮停止。"
+                elif force_finish:
+                    hint = "仅调用 finish 提交已有结论，注明缺口，answer 不能为空。"
+                else:
+                    hint = "请返回一个工具调用，证据已足够时立即调用 finish。"
+                state.trajectory.append(dict(
+                    trial=str(state.trial), step=str(step_index), source=source,
+                    thought="", action="None", observation=f"[Protocol] {thought}。{hint}",
+                ))
+                if exhausted:
+                    break
+                continue
+            correcting = False
 
             if action is None:
                 state.trajectory.append(
@@ -314,6 +346,7 @@ class LangChainResearchAgent:
                 ids = set(re.findall(r"^\[((?:INC|SPEC)-[A-Z0-9-]+)\]", observation, re.M))
                 if ids and not ids.difference(seen_docs):
                     observation = "[Guard] 本次检索无新增文档，请依据已有证据提交：" + ", ".join(sorted(ids))
+                    force_finish = self.docs_only
                     logger.info("检索无新增证据 trial=%d step=%d", state.trial, step_index)
                 seen_docs.update(ids)
             state.trajectory.append(
@@ -333,7 +366,7 @@ class LangChainResearchAgent:
     # ---------- 5) Evaluate ----------
     @staticmethod
     def _observation_is_usable(observation: str) -> bool:
-        blocked_prefixes = ("[Error", "[Tool Error", "[Validation", "[Guard", "[Finish")
+        blocked_prefixes = ("[Protocol", "[Error", "[Tool Error", "[Validation", "[Guard", "[Finish")
         text = observation.strip()
         if not text or text.startswith(blocked_prefixes):
             return False
@@ -369,6 +402,8 @@ class LangChainResearchAgent:
             except Exception as exc:  # noqa: BLE001
                 self._record(state, "evaluate", exc)
             else:
+                if result.passed and not state.draft_answer:
+                    return False, "尚未通过 finish 提交有效草稿。", None
                 passed = bool(result.passed)
                 feedback = result.feedback.strip() or (
                     "模型判定通过。" if passed else "模型判定未通过，但未给出原因。"
@@ -377,6 +412,8 @@ class LangChainResearchAgent:
                 logger.info("评估（LLM）passed=%s feedback=%s", passed, _truncate(feedback, 160))
                 return passed, feedback, final_answer
 
+        if self.brain is not None and not state.draft_answer:
+            return False, "尚未通过 finish 提交有效草稿。", None
         passed, feedback = self._fallback_evaluate(state)
         logger.info("评估使用本地兜底：passed=%s feedback=%s", passed, feedback)
         return passed, feedback, state.draft_answer

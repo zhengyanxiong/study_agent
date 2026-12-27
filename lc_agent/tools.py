@@ -22,7 +22,7 @@ class RunPythonArgs(BaseModel):
 
 
 class FinishArgs(BaseModel):
-    answer: str = Field(default="", description="最终答案；信息不足时不要调用这个工具")
+    answer: str = Field(min_length=1, description="非空答案，明确区分已知结论和缺失信息")
 
 
 def run_python(code: str) -> str:
@@ -70,7 +70,7 @@ def build_tools(*, offline: bool = False, docs_only: bool = False) -> List[BaseT
         StructuredTool.from_function(
             func=finish,
             name="finish",
-            description="提交最终答案并结束本轮；没有足够信息时不要调用。",
+            description="证据充分时立即提交答案；最后一步提交已有结论并标明缺口，禁止编造。",
             args_schema=FinishArgs,
         ),
     ]
