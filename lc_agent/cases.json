@@ -1,0 +1,30 @@
+[
+  {
+    "id": "queue-natural",
+    "goal": "服务重启后出现消息重复消费，帮我查一下历史上有没有类似故障，是什么原因，怎么解决的？",
+    "documents": ["INC-204"],
+    "contains": ["INC-204", "幂等", "ACK"],
+    "max_searches": 1
+  },
+  {
+    "id": "queue-extract",
+    "goal": "请仅使用 search_docs 工具查询任务队列模块中与服务重启后重复消费相关的历史故障复盘。只需提取知识库原文中的故障编号、原因描述和修复方案。不要扩展分析，不需要检查现网代码、配置或日志，不需要验证故障机理。若原文存在疑点，请标注出来。",
+    "documents": ["INC-204"],
+    "contains": ["INC-204", "幂等", "ACK"],
+    "max_searches": 1
+  },
+  {
+    "id": "multi-incident",
+    "goal": "请对比 INC-204、INC-305 和 INC-406 的故障原因和修复方案，按编号列出。",
+    "documents": ["INC-204", "INC-305", "INC-406"],
+    "contains": ["INC-204", "INC-305", "INC-406"],
+    "max_searches": 3
+  },
+  {
+    "id": "queue-cross-doc",
+    "goal": "对比任务队列选型规范与重复消费故障复盘，说明规范是否覆盖幂等问题，引用两份文档。",
+    "documents": ["SPEC-QUEUE", "INC-204"],
+    "contains": ["幂等", "INC-204"],
+    "max_searches": 3
+  }
+]

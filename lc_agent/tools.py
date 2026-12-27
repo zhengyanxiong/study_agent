@@ -46,17 +46,19 @@ def finish(answer: str = "") -> str:
     return "[Finish] 已提交最终答案。"
 
 
-def build_tools(*, offline: bool = False) -> List[BaseTool]:
+def build_tools(*, offline: bool = False, docs_only: bool = False) -> List[BaseTool]:
     """三个工具：检索、执行代码、结束。
 
     finish 也做成工具，是为了让模型用同一个动作空间表达「可以收尾了」，
     Agent 在执行前截住它，不会真的跑函数体。
     """
-    return [
+    tools = [
         StructuredTool.from_function(
             func=partial(search_docs, offline=True) if offline else search_docs,
             name="search_docs",
-            description="检索任务队列、上下文记忆和向量检索知识库，可按模块和文档类型筛选规范或故障复盘。",
+            description="检索任务队列(queue)、上下文记忆(memory)、向量检索(retrieval)。"
+                        "可筛选规范(spec)或复盘(postmortem)。含故障编号时精确查找，否则返回最相近的至多三条。"
+                        "每行是[稳定编号]、元数据和该条完整正文，无另一个详情接口。",
             args_schema=SearchDocsArgs,
         ),
         StructuredTool.from_function(
@@ -72,3 +74,4 @@ def build_tools(*, offline: bool = False) -> List[BaseTool]:
             args_schema=FinishArgs,
         ),
     ]
+    return [tool for tool in tools if tool.name != "run_python"] if docs_only else tools

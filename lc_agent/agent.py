@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from pydantic import ValidationError
@@ -22,12 +24,18 @@ from common_data import AgentState, MemoryItem
 
 from .memory import LongTermMemory
 from .schemas import Evaluation, Reflection
+from model_trace import stage
 
 logger = logging.getLogger(__name__)
 
 MAX_PLAN_STEPS = 6
-PROMPT_OBSERVATION_LIMIT = 300
+PROMPT_OBSERVATION_LIMIT = 1200
 TRAJECTORY_LIMIT = 6
+
+
+@dataclass
+class ResearchState(AgentState):
+    status: str = "FAILED"
 
 
 class Brain(Protocol):
@@ -79,6 +87,7 @@ class LangChainResearchAgent:
         max_steps_per_trial: int = 4,
     ) -> None:
         self.tools = {tool.name: tool for tool in tools}
+        self.docs_only = set(self.tools) == {"search_docs", "finish"}
         self.memory = memory
         self.brain = brain
         self.max_trials = max_trials
@@ -127,24 +136,30 @@ class LangChainResearchAgent:
         return "\n".join(f"- {item}" for item in state.reflections[-2:])
 
     # ---------- 1) Plan ----------
-    def _plan(self, state: AgentState, recalled: List[MemoryItem]) -> List[str]:
+    @stage
+    def _plan(self, state: AgentState, recalled: List[MemoryItem], feedback: str) -> List[str]:
         steps: List[str] = []
         if self.brain is not None:
             try:
-                steps = self.brain.plan(goal=state.goal, memories=self._format_memories(recalled))
+                context = self._format_memories(recalled)
+                if feedback:
+                    context += f"\n上次反馈：{feedback}\n反思：{self._format_reflections(state)}"
+                context += f"\n本轮最多 {self.max_steps_per_trial} 步，含 finish。可用工具：\n"
+                context += "\n".join(f"{t.name}: {t.description}" for t in self.tools.values())
+                steps = self.brain.plan(goal=state.goal, memories=context)
             except Exception as exc:  # noqa: BLE001 - 兜底优先，不让模型层打断控制流
                 self._record(state, "plan", exc)
 
         steps = [str(step).strip() for step in steps if str(step).strip()]
         if steps:
             state.plan_source = "llm"
-            state.plan = steps[:MAX_PLAN_STEPS]
+            state.plan = steps[:min(MAX_PLAN_STEPS, self.max_steps_per_trial)]
             logger.info("计划生成成功（LLM，%d 步）：%s", len(state.plan), state.plan)
             return state.plan
 
         mem_hint = f"（已参考 {len(recalled)} 条历史记忆）" if recalled else ""
         state.plan_source = "fallback"
-        state.plan = [
+        state.plan = ["检索相关文档", "依据原文提交答案"] if self.docs_only else [
             f"收集与目标相关的资料或上下文{mem_hint}",
             "执行核心分析或代码验证",
             "整合结论并检查是否满足目标",
@@ -158,6 +173,7 @@ class LangChainResearchAgent:
             return "search_docs", {"query": state.goal}
         return None
 
+    @stage
     def _react_step(
         self,
         state: AgentState,
@@ -209,6 +225,7 @@ class LangChainResearchAgent:
         return f"（兜底）先调用 {action[0]} 获取基础信息。", action, "fallback"
 
     # ---------- 3) 工具执行 ----------
+    @stage
     def _execute_action(
         self,
         state: AgentState,
@@ -248,6 +265,7 @@ class LangChainResearchAgent:
     # ---------- 4) 单轮步骤循环 ----------
     def _run_trial_steps(self, state: AgentState) -> None:
         seen_actions: set = set()
+        seen_docs: set[str] = set()
 
         for step_index in range(1, self.max_steps_per_trial + 1):
             state.current_step_idx = step_index
@@ -273,6 +291,7 @@ class LangChainResearchAgent:
                 sort_keys=True,
             )
             if signature in seen_actions:
+                can_submit = self.docs_only and bool(seen_docs) and step_index < self.max_steps_per_trial
                 state.trajectory.append(
                     {
                         "trial": str(state.trial),
@@ -280,14 +299,23 @@ class LangChainResearchAgent:
                         "source": source,
                         "thought": thought,
                         "action": signature,
-                        "observation": "[Guard] 检测到重复动作，提前结束本轮以避免空转。",
+                        "observation": ("[Guard] 本次检索无新增文档，请提交已有结果。" if can_submit
+                                        else "[Guard] 检测到重复动作，提前结束本轮以避免空转。"),
                     }
                 )
+                if can_submit:
+                    continue
                 logger.warning("检测到重复动作，提前结束 trial=%d", state.trial)
                 break
             seen_actions.add(signature)
 
             observation, should_finish = self._execute_action(state, tool_name, tool_args)
+            if tool_name == "search_docs":
+                ids = set(re.findall(r"^\[((?:INC|SPEC)-[A-Z0-9-]+)\]", observation, re.M))
+                if ids and not ids.difference(seen_docs):
+                    observation = "[Guard] 本次检索无新增文档，请依据已有证据提交：" + ", ".join(sorted(ids))
+                    logger.info("检索无新增证据 trial=%d step=%d", state.trial, step_index)
+                seen_docs.update(ids)
             state.trajectory.append(
                 {
                     "trial": str(state.trial),
@@ -296,6 +324,7 @@ class LangChainResearchAgent:
                     "thought": thought,
                     "action": json.dumps([tool_name, tool_args], ensure_ascii=False),
                     "observation": observation,
+                    "tool": tool_name,
                 }
             )
             if should_finish:
@@ -308,7 +337,7 @@ class LangChainResearchAgent:
         text = observation.strip()
         if not text or text.startswith(blocked_prefixes):
             return False
-        return not text.startswith("无动作可执行")
+        return not text.startswith(("无动作可执行", "未检索到匹配文档"))
 
     def _fallback_evaluate(self, state: AgentState) -> Tuple[bool, str]:
         current_items = self._current_trial_items(state)
@@ -321,7 +350,14 @@ class LangChainResearchAgent:
                 return True, "本地兜底评估：已获得有效工具观察，且轨迹可追溯。"
         return False, "本地兜底评估：所有工具调用均失败或没有产生可用观察。"
 
+    @stage
     def _evaluate(self, state: AgentState) -> Tuple[bool, str, Optional[str]]:
+        if self.docs_only:
+            hits = self._evidence(state)
+            if not hits:
+                return False, "未检索到匹配文档，无法依据知识库回答。", None
+            if self.brain and not state.draft_answer:
+                return False, "已有检索证据，请在预算内调用 finish 提交答案。", None
         if self.brain is not None:
             try:
                 result = self.brain.evaluate(
@@ -346,6 +382,7 @@ class LangChainResearchAgent:
         return passed, feedback, state.draft_answer
 
     # ---------- 6) Reflexion ----------
+    @stage
     def _reflect(self, state: AgentState, feedback: str) -> str:
         reflection = ""
         if self.brain is not None:
@@ -392,9 +429,15 @@ class LangChainResearchAgent:
                 return f"已完成任务「{state.goal}」。关键观察：{observation}"
         return f"已完成任务「{state.goal}」，但没有产生可展示的观察结果。"
 
-    def run(self, user_id: str, goal: str) -> AgentState:
+    def _evidence(self, state: AgentState) -> List[str]:
+        return [
+            item["observation"] for item in self._current_trial_items(state)
+            if item.get("tool") == "search_docs" and self._observation_is_usable(item["observation"])
+        ]
+
+    def run(self, user_id: str, goal: str) -> ResearchState:
         recalled = self.memory.search(query=goal, user_id=user_id, top_k=3)
-        state = AgentState(user_id=user_id, goal=goal)
+        state = ResearchState(user_id=user_id, goal=goal)
         logger.info(
             "任务开始 user_id=%s goal=%s recalled=%d brain=%s",
             user_id,
@@ -404,12 +447,13 @@ class LangChainResearchAgent:
         )
 
         last_feedback = ""
+        evidence = {}
         for trial in range(1, self.max_trials + 1):
             state.trial = trial
             state.draft_answer = None
             logger.info("trial %d/%d 开始", trial, self.max_trials)
 
-            self._plan(state, recalled)
+            self._plan(state, recalled, last_feedback)
             self._run_trial_steps(state)
 
             passed, feedback, final_answer = self._evaluate(state)
@@ -417,6 +461,7 @@ class LangChainResearchAgent:
             if passed:
                 state.final_answer = self._compose_final_answer(state, final_answer)
                 state.success = True
+                state.status = "SUCCESS"
                 logger.info("trial %d 通过评估，任务完成", trial)
                 self.memory.add(
                     MemoryItem(
@@ -428,12 +473,19 @@ class LangChainResearchAgent:
                 )
                 return state
 
-            self._reflect(state, feedback)
+            for block in self._evidence(state):
+                for line in block.splitlines():
+                    evidence.setdefault(line.split("]", 1)[0], line)
+            if trial < self.max_trials:
+                self._reflect(state, feedback)
 
         state.final_answer = (
             f"已达到最大尝试次数（{self.max_trials} 次），仍未完全通过评估。"
             f"最后一次反馈：{last_feedback}"
         )
+        if evidence:
+            state.status = "PARTIAL"
+            state.final_answer = "部分结果（仅列召回原文，未通过评估）：\n" + "\n".join(evidence.values()) + "\n" + state.final_answer
         state.success = False
         logger.warning("达到最大尝试次数，任务未通过评估")
         return state

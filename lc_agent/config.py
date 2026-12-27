@@ -8,6 +8,8 @@ from typing import Optional
 
 from langchain_openai import ChatOpenAI
 
+from model_trace import ModelClient
+
 DEFAULT_MODEL = "deepseek-v4-flash"
 
 
@@ -64,4 +66,5 @@ class LangChainConfig:
             timeout=cfg.timeout,
             temperature=cfg.temperature,
             max_retries=0,
+            http_client=ModelClient("chat", timeout=cfg.timeout),
         )

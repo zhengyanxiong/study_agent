@@ -17,7 +17,7 @@ class Plan(BaseModel):
 
     steps: List[str] = Field(
         min_length=1,
-        description="2-5 个可执行步骤，每步写清要拿到什么证据",
+        description="最少必要步骤，每步写清要拿到什么证据，最后提交答案",
     )
 
 

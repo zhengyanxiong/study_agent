@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from common_data import MemoryItem
 from lc_agent.agent import LangChainResearchAgent
+from lc_agent.brain import LangChainBrain
 from lc_agent.cli import main
 from lc_agent.config import LangChainConfig, LangChainConfigError
 from lc_agent.memory import LongTermMemory
@@ -100,18 +101,19 @@ class ToolTests(unittest.TestCase):
         llama._get_index.cache_clear()
         self.addCleanup(llama._get_index.cache_clear)
         with self.assertLogs(llama.logger, level="INFO") as logs:
-            llama.search_docs("INC-204", module="queue", offline=True)
+            llama.search_docs("重复消费", module="queue", offline=True)
+            llama.search_docs("幂等", offline=True)
             llama.search_docs("INC-999", offline=True)
             with patch.object(llama, "VectorStoreIndex", side_effect=RuntimeError("private")):
                 llama._get_index.cache_clear()
-                llama.search_docs("INC-204", offline=True)
+                llama.search_docs("重复消费", offline=True)
         trace = "\n".join(logs.output)
         for event in (
             "index.build.complete", "cache=miss", "cache=hit", "search.hit rank=1",
             "search.complete matches=0", "search.failed stage=index error=RuntimeError",
         ):
             self.assertIn(event, trace)
-        self.assertNotIn("INC-204", trace)
+        self.assertNotIn("重复消费", trace)
         self.assertNotIn("private", trace)
 
     def test_offline_index_is_lazy_and_reused(self) -> None:
@@ -299,7 +301,7 @@ class AgentLoopTests(unittest.TestCase):
         state = make_agent(brain, max_trials=2).run(user_id="u_001", goal="算平方和")
 
         self.assertFalse(state.success)
-        self.assertEqual(len(state.reflections), 2)
+        self.assertEqual(len(state.reflections), 1)
         self.assertIn("最大尝试次数", state.final_answer)
 
     def test_max_trials_stops_and_keeps_last_feedback(self) -> None:
@@ -311,7 +313,7 @@ class AgentLoopTests(unittest.TestCase):
 
         self.assertFalse(state.success)
         self.assertEqual(brain.evaluate_calls, 2)
-        self.assertEqual(brain.reflect_calls, 2)
+        self.assertEqual(brain.reflect_calls, 1)
         self.assertIn("还是没答案", state.final_answer)
 
     def test_offline_without_brain(self) -> None:
@@ -340,6 +342,56 @@ class AgentLoopTests(unittest.TestCase):
 
         self.assertIn("1. 先用 run_python 算，再核对", brain.last_act_kwargs["plan"])
         self.assertIn("trial=1 step=1", brain.last_act_kwargs["trajectory"])
+
+
+class KnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        self.tools = build_tools(offline=True, docs_only=True)
+        self.assertEqual({t.name for t in self.tools}, {"search_docs", "finish"})
+
+    def test_exact_lookup_bypasses_embeddings(self):
+        with patch.object(llama, "_get_index") as index:
+            result = llama.search_docs("请查 inc-204 的处理方案")
+            self.assertIn("发送 ACK 前退出", result)
+            self.assertNotIn("INC-305", result)
+            self.assertIn("未检索到", llama.search_docs("INC-204", doc_type="spec"))
+            self.assertIn("未检索到", llama.search_docs("INC-999"))
+            index.assert_not_called()
+
+    def test_finish_only_after_duplicate_or_at_budget(self):
+        brain = LangChainBrain(LangChainConfig(api_key="offline-test"), tools=self.tools)
+        self.assertIsNotNone(brain.finish_chain)
+        with patch.object(brain, "finish_chain") as finish, patch.object(brain, "action_chain") as normal:
+            for step, trace in [(1, ""), (2, "[Guard] 本次检索无新增文档"), (4, "已有结果")]:
+                brain.act(goal="复盘", trial=1, max_trials=2, step=step, max_steps=4,
+                          plan="检索", trajectory=trace, reflections="")
+            self.assertEqual(finish.invoke.call_count, 2)
+            self.assertEqual(normal.invoke.call_count, 1)
+
+    def test_no_hits_cannot_pass(self):
+        agent = LangChainResearchAgent(self.tools, LongTermMemory(), max_trials=1)
+        state = agent.run("u", "INC-999")
+        self.assertEqual(state.status, "FAILED")
+        self.assertFalse(state.success)
+
+    def test_replan_and_partial(self):
+        brain = FakeBrain(actions=[
+            ("查", [["search_docs", {"query": "INC-204"}]]),
+            ("换词", [["search_docs", {"query": "INC-204 原因"}]]),
+            ("提交", [["finish", {"answer": "无依据的结论"}]]),
+        ], evaluations=[Evaluation(passed=False, feedback="缺少修复依据")],
+            reflections=[Reflection(reflection="引用原文")])
+        agent = LangChainResearchAgent(self.tools, LongTermMemory(), brain)
+        with patch.object(brain, "plan", wraps=brain.plan) as planner:
+            state = agent.run("u", "查复盘")
+        self.assertEqual(state.status, "PARTIAL")
+        self.assertFalse(state.success)
+        self.assertIn("无新增文档", state.trajectory[1]["observation"])
+        self.assertIn("缺少修复依据", planner.call_args.kwargs["memories"])
+        self.assertIn("引用原文", planner.call_args.kwargs["memories"])
+        self.assertNotIn("run_python", planner.call_args.kwargs["memories"])
+        self.assertIn("INC-204", state.final_answer)
+        self.assertNotIn("无依据的结论", state.final_answer)
 
 
 class CliTests(unittest.TestCase):

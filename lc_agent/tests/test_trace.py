@@ -1,0 +1,108 @@
+import io
+import json
+import os
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import httpx
+
+from lc_agent.cli import main
+from llama_agent.llama import _get_index
+from model_trace import ModelClient, recording
+
+
+class TraceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("model_trace.RUNS", self.root))
+        self.enterContext(patch("lc_agent.cli._load_dotenv_safely"))
+        self.enterContext(patch.dict(os.environ, {
+            "RELAY_API_KEY": "fake-secret-token",
+            "RELAY_BASE_URL": "https://example.invalid/v1",
+            "EMBEDDING_API_KEY": "fake-secret-token",
+            "EMBEDDING_BASE_URL": "https://example.invalid/v1",
+        }, clear=True))
+        _get_index.cache_clear()
+        self.addCleanup(_get_index.cache_clear)
+
+    def test_complete_chat_and_embedding_io(self):
+        answer = "INC-204 " + "正文" * 1500
+        messages = iter([
+            {"content": '{"steps":["查编号","提交"]}'},
+            self.tool_call("search_docs", {"query": "INC-204"}),
+            self.tool_call("finish", {"answer": "不完整"}),
+            {"content": '{"passed":false,"feedback":"缺原因","final_answer":""}'},
+            {"content": '{"reflection":"补充原因","next_action":"检索"}'},
+            {"content": '{"steps":["检索","提交"]}'},
+            self.tool_call("search_docs", {"query": "重复消费", "module": "queue", "doc_type": "postmortem"}),
+            self.tool_call("finish", {"answer": answer}),
+            {"content": json.dumps(dict(passed=True, feedback="通过", final_answer=answer))},
+        ])
+
+        def respond(request):
+            payload = json.loads(request.content)
+            if request.url.path.endswith("/embeddings"):
+                vectors = [dict(index=i, embedding=[0.2, 0.8], object="embedding")
+                           for i, _ in enumerate(payload["input"])]
+                return httpx.Response(200, json=dict(data=vectors, model="test", object="list",
+                                                     usage=dict(prompt_tokens=1, total_tokens=1)))
+            msg = next(messages)
+            reason = "tool_calls" if "tool_calls" in msg else "stop"
+            return httpx.Response(200, json=dict(
+                id="demo", created=1, model="test", object="chat.completion",
+                choices=[dict(index=0, message=dict(role="assistant", **msg), finish_reason=reason)]))
+
+        with patch.object(httpx.HTTPTransport, "handle_request", side_effect=respond), redirect_stdout(io.StringIO()):
+            code = main(["测试", "--docs-only", "--trace", "--json"])
+        raw = next(self.root.glob("*/single.json")).read_text()
+        trace = json.loads(raw)
+        self.assertEqual(code, 0, trace["state"]["llm_errors"])
+        self.assertNotIn("fake-secret-token", raw)
+        first = [c for c in trace["calls"] if c["trial"] == 1]
+        self.assertEqual([c["stage"] for c in first], ["plan", "react_step", "react_step", "evaluate", "reflect"])
+        calls = [c for c in trace["calls"] if c["trial"] == 2]
+        self.assertIn("补充原因", calls[0]["input"]["messages"][-1]["content"])
+        self.assertEqual([c["stage"] for c in calls],
+                         ["plan", "react_step", "execute_action", "execute_action", "react_step", "evaluate"])
+        self.assertEqual(calls[2]["output"]["data"][0]["embedding"], [0.2, 0.8])
+        self.assertEqual(calls[3]["input"]["input"], ["重复消费"])
+        self.assertEqual(calls[4]["step"], 2)
+        self.assertEqual(answer, json.loads(calls[5]["output"]["choices"][0]["message"]["content"])["final_answer"])
+        self.assertIn(answer, calls[5]["input"]["messages"][-1]["content"])
+        self.assertIn("tools", calls[1]["input"])
+
+    @staticmethod
+    def tool_call(name, args):
+        fn = dict(name=name, arguments=json.dumps(args, ensure_ascii=False))
+        return dict(content="", tool_calls=[dict(id="x", type="function", function=fn)])
+
+    def test_transport_failure_and_retry(self):
+        path = self.root / "attempts.json"
+        responses = iter([httpx.ConnectError("failed"), httpx.Response(200, text="bad JSON")])
+
+        def respond(request):
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with recording(path, {"calls": []}), ModelClient("chat", transport=httpx.MockTransport(respond)) as client:
+            with self.assertRaises(httpx.ConnectError):
+                client.post("https://example.invalid", json={"model": "test"})
+            client.post("https://example.invalid", json={"model": "test"})
+        calls = json.loads(path.read_text())["calls"]
+        self.assertEqual(calls[0]["error"], "ConnectError")
+        self.assertEqual(calls[1]["output"], "bad JSON")
+
+    def test_batch_continues_after_failed_check(self):
+        cases = Path(__file__).parents[1] / "cases.json"
+        with patch("lc_agent.cli.load_cases") as load, redirect_stdout(io.StringIO()):
+            from lc_agent.cases import load_cases
+            load.return_value = load_cases(cases)
+            load.return_value[0].contains.append("故意不匹配")
+            self.assertEqual(main(["--cases", str(cases), "--docs-only", "--offline"]), 1)
+        results = json.loads(next(self.root.glob("*/summary.json")).read_text())
+        self.assertEqual([r["passed"] for r in results], [False, True, True, True])

@@ -65,44 +65,61 @@ class LocalEmbedding(BaseEmbedding):
         return self._get_query_embedding(query)
 
 
+@lru_cache(maxsize=1)
+def _documents() -> list[Document]:
+    return [
+        Document(
+            id_="SPEC-QUEUE",
+            text="任务队列选型：轻量 I/O 任务可用 asyncio + Redis Streams；需要死信队列与强重试建议选 Celery。",
+            metadata={"module": "queue", "doc_type": "spec"},
+        ),
+        Document(
+            id_="INC-204",
+            text="故障 INC-204：服务重启后重复消费。原因：业务事务已提交，消费者在发送 ACK 前退出，"
+                 "消息队列重投未确认的消息，消费端未做幂等校验，导致重复扣减库存。"
+                 "修复方案：用订单号和事件类型做幂等唯一约束，消费记录与库存更新在同一事务提交，"
+                 "成功后再 ACK，重复投递时跳过已处理的业务。",
+            metadata={"module": "queue", "doc_type": "postmortem"},
+        ),
+        Document(
+            id_="SPEC-MEMORY",
+            text="上下文窗口治理解析：定期摘要历史工具输出，避免日志撑爆上下文。",
+            metadata={"module": "memory", "doc_type": "spec"},
+        ),
+        Document(
+            id_="INC-305",
+            text="故障 INC-305：完整日志反复写入历史导致上下文溢出。限制单次工具输出长度，保留摘要和原文引用。",
+            metadata={"module": "memory", "doc_type": "postmortem"},
+        ),
+        Document(
+            id_="SPEC-RETRIEVAL",
+            text="向量检索规范：文档与查询使用同一嵌入模型，按模块和文档类型过滤后返回最相似的三个片段。",
+            metadata={"module": "retrieval", "doc_type": "spec"},
+        ),
+        Document(
+            id_="INC-406",
+            text="故障 INC-406：切换嵌入模型后向量维度不一致，查询失败。用新模型重建索引并验证召回后再切换流量。",
+            metadata={"module": "retrieval", "doc_type": "postmortem"},
+        ),
+    ]
+
+
 @lru_cache(maxsize=2)
 def _get_index(config: EmbeddingConfig | None) -> VectorStoreIndex:
     started = perf_counter()
     backend = "local" if config is None else f"openai:{config.model}"
     logger.info("index.build.start backend=%s", backend)
-    docs = [
-        Document(
-            text="任务队列选型：轻量 I/O 任务可用 asyncio + Redis Streams；需要死信队列与强重试建议选 Celery。",
-            metadata={"module": "queue", "doc_type": "spec"},
-        ),
-        Document(
-            text="故障 INC-204：消息处理未做幂等且提前 ACK 导致重启后重复消费。修复方式为幂等校验 + 成功后 ACK。",
-            metadata={"module": "queue", "doc_type": "postmortem"},
-        ),
-        Document(
-            text="上下文窗口治理解析：定期摘要历史工具输出，避免日志撑爆上下文。",
-            metadata={"module": "memory", "doc_type": "spec"},
-        ),
-        Document(
-            text="故障 INC-305：完整日志反复写入历史导致上下文溢出。限制单次工具输出长度，保留摘要和原文引用。",
-            metadata={"module": "memory", "doc_type": "postmortem"},
-        ),
-        Document(
-            text="向量检索规范：文档与查询使用同一嵌入模型，按模块和文档类型过滤后返回最相似的三个片段。",
-            metadata={"module": "retrieval", "doc_type": "spec"},
-        ),
-        Document(
-            text="故障 INC-406：切换嵌入模型后向量维度不一致，查询失败。用新模型重建索引并验证召回后再切换流量。",
-            metadata={"module": "retrieval", "doc_type": "postmortem"},
-        ),
-    ]
+    docs = _documents()
     if config is None:
         terms = sorted({term for doc in docs for term in LocalEmbedding.terms(doc.text)})
         model = LocalEmbedding(vocabulary={term: i for i, term in enumerate(terms)})
     else:
+        from model_trace import ModelClient
+
         # model_name 允许使用 OpenAI 兼容服务的自定义模型名。
         model = OpenAIEmbedding(
-            model_name=config.model, api_key=config.api_key, api_base=config.base_url
+            model_name=config.model, api_key=config.api_key, api_base=config.base_url,
+            http_client=ModelClient("embedding", timeout=60),
         )
     # 示例文档均为单段，直接作为节点，离线时无需下载分词器。
     index = VectorStoreIndex(docs, embed_model=model)
@@ -113,6 +130,14 @@ def _get_index(config: EmbeddingConfig | None) -> VectorStoreIndex:
         (perf_counter() - started) * 1000,
     )
     return index
+
+
+def _render(nodes) -> str:
+    if not nodes:
+        return "未检索到匹配文档；建议放宽 module/doc_type 过滤条件或调整 query 关键词后重试。"
+    return "\n".join(
+        f"[{node.node_id}] {node.metadata} -> {node.get_content().strip()}" for node in nodes
+    )
 
 
 def search_docs(
@@ -130,6 +155,17 @@ def search_docs(
             "search.start query_length=%d module=%s doc_type=%s offline_requested=%s",
             len(query), module or "*", doc_type or "*", offline,
         )
+        ids = set(re.findall(r"(?<![A-Z0-9])INC-\d+(?![A-Z0-9])", query.upper()))
+        if ids:
+            matches = [
+                doc for doc in _documents() if doc.node_id in ids
+                and (module is None or doc.metadata["module"] == module)
+                and (doc_type is None or doc.metadata["doc_type"] == doc_type)
+            ]
+            logger.info("search.complete matches=%d mode=exact elapsed_ms=%.1f",
+                        len(matches), (perf_counter() - started) * 1000)
+            return _render(matches)
+
         filter_items = []
         if module is not None:
             filter_items.append(
@@ -171,15 +207,7 @@ def search_docs(
             candidates, len(results), (perf_counter() - retrieval_started) * 1000,
         )
 
-        if not results:
-            logger.info(
-                "search.complete matches=0 elapsed_ms=%.1f",
-                (perf_counter() - started) * 1000,
-            )
-            return "未检索到匹配文档；建议放宽 module/doc_type 过滤条件或调整 query 关键词后重试。"
-
         stage = "format"
-        chunks = []
         for idx, item in enumerate(results, start=1):
             meta = item.node.metadata or {}
             logger.info(
@@ -187,14 +215,12 @@ def search_docs(
                 idx, round(item.score, 4) if item.score is not None else None,
                 meta.get("module"), meta.get("doc_type"), item.node.node_id,
             )
-            content = item.node.get_content().strip()
-            chunks.append(f"[{idx}] {meta} -> {content}")
         logger.info(
             "search.complete matches=%d elapsed_ms=%.1f",
             len(results),
             (perf_counter() - started) * 1000,
         )
-        return "\n".join(chunks)
+        return _render([item.node for item in results])
     except Exception as exc:
         logger.error(
             "search.failed stage=%s error=%s module=%s doc_type=%s elapsed_ms=%.1f",

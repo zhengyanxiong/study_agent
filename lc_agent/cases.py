@@ -1,0 +1,49 @@
+"""批量回归用例和独立于模型自评的结果检查。"""
+
+import re
+from collections import Counter
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+
+class Case(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
+    goal: str = Field(min_length=1)
+    documents: list[str] = Field(default_factory=list)
+    contains: list[str] = Field(default_factory=list)
+    max_searches: int | None = Field(default=None, ge=0)
+    expect_success: bool = True
+
+
+def load_cases(path: Path) -> list[Case]:
+    cases = TypeAdapter(list[Case]).validate_json(path.read_bytes())
+    ids = {case.id.lower() for case in cases}
+    if not cases or "summary" in ids or len(ids) != len(cases):
+        raise ValueError("用例列表不能为空，id 必须唯一且不能为 summary")
+    return cases
+
+
+def check_case(case, state, calls):
+    searches = [item for item in state.trajectory if item.get("tool") == "search_docs"]
+    docs = set()
+    for item in searches:
+        docs.update(re.findall(r"^\[([A-Z]+-[A-Z0-9-]+)\]", item["observation"], re.M))
+    failures = []
+    if state.success != case.expect_success:
+        failures.append(f"预期 success={case.expect_success}，实际 {state.status}")
+    if state.llm_errors or any(t["observation"].startswith("[Tool Error") for t in state.trajectory):
+        failures.append("发生模型降级或工具异常")
+    if case.max_searches is not None and len(searches) > case.max_searches:
+        failures.append(f"检索次数超过 {case.max_searches}")
+    for doc in case.documents:
+        if doc not in docs:
+            failures.append(f"缺少文档 {doc}")
+    for word in case.contains:
+        if word not in (state.final_answer or ""):
+            failures.append(f"答案缺少 {word}")
+    return dict(id=case.id, passed=not failures, failures=failures, status=state.status,
+                trials=state.trial, searches=len(searches), documents=sorted(docs),
+                requests=dict(Counter(c["kind"] for c in calls)))
