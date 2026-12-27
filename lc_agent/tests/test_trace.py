@@ -34,7 +34,7 @@ class TraceTests(unittest.TestCase):
             {"content": '{"steps":["查编号","提交"]}'},
             self.tool_call("search_docs", {"query": "INC-204"}),
             self.tool_call("finish", {"answer": "不完整"}),
-            {"content": '{"passed":false,"feedback":"缺原因","final_answer":""}'},
+            {"content": '{"passed":false,"feedback":"缺原因","missing_evidence":["缺原因"],"final_answer":""}'},
             {"content": '{"reflection":"补充原因","next_action":"检索"}'},
             {"content": '{"steps":["检索","提交"]}'},
             self.tool_call("search_docs", {"query": "重复消费", "module": "queue", "doc_type": "postmortem"}),
@@ -171,3 +171,33 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(last["tools"], first["tools"])
         self.assertEqual(len(last["tools"]), 3)
         self.assertIn("[Protocol]", last["messages"][-1]["content"])
+
+    def test_missing_draft_retry_uses_prior_documents_in_finish_and_evaluation(self):
+        messages = iter([
+            {"content": '{"steps":["查复盘","提交"]}'},
+            self.tool_call("search_docs", {"query": "INC-204"}),
+            {"content": "缺少工具调用"},
+            {"content": '{"passed":false,"feedback":"原文足够，补交答案","missing_evidence":[]}'},
+            self.tool_call("finish", {"answer": "INC-204 需幂等校验"}),
+            {"content": '{"passed":true,"feedback":"通过"}'},
+        ])
+
+        def respond(request):
+            msg = next(messages)
+            reason = "tool_calls" if "tool_calls" in msg else "stop"
+            return httpx.Response(200, json=dict(
+                id="demo", created=1, model="test", object="chat.completion",
+                choices=[dict(index=0, message=dict(role="assistant", **msg), finish_reason=reason)]))
+
+        with patch.object(httpx.HTTPTransport, "handle_request", side_effect=respond), redirect_stdout(io.StringIO()):
+            code = main(["查 INC-204", "--max-steps", "2", "--trace", "--json"])
+        data = json.loads(next(self.root.glob("*/single.json")).read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(data["summary"]["searches"], 1)
+        retry = [c for c in data["calls"] if c["trial"] == 2]
+        self.assertEqual([c["stage"] for c in retry], ["react_step", "evaluate"])
+        self.assertEqual(retry[0]["input"]["tool_choice"]["function"]["name"], "finish")
+        for call in retry:
+            text = call["input"]["messages"][-1]["content"]
+            self.assertIn("消费记录与库存更新在同一事务提交", text)
+            self.assertIn("原文足够，补交答案", text)

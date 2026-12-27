@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
-from llama_agent.llama import SearchDocsArgs, search_docs
+from llama_agent.llama import SearchDocsArgs, search_with_documents
 
 
 class RunPythonArgs(BaseModel):
@@ -54,7 +54,8 @@ def build_tools(*, offline: bool = False, docs_only: bool = False) -> List[BaseT
     """
     tools = [
         StructuredTool.from_function(
-            func=partial(search_docs, offline=True) if offline else search_docs,
+            func=partial(search_with_documents, offline=True) if offline else search_with_documents,
+            response_format="content_and_artifact",
             name="search_docs",
             description="检索任务队列(queue)、上下文记忆(memory)、向量检索(retrieval)。"
                         "可筛选规范(spec)或复盘(postmortem)。含故障编号时精确查找，否则返回最相近的至多三条。"

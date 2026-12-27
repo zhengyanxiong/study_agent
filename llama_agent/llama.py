@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 import re
 from functools import lru_cache
 from time import perf_counter
@@ -132,12 +133,28 @@ def _get_index(config: EmbeddingConfig | None) -> VectorStoreIndex:
     return index
 
 
-def _render(nodes) -> str:
+@dataclass(frozen=True)
+class RetrievedDoc:
+    doc_id: str
+    module: str
+    doc_type: str
+    content: str
+
+    def render(self) -> str:
+        metadata = {"module": self.module, "doc_type": self.doc_type}
+        return f"[{self.doc_id}] {metadata} -> {self.content}"
+
+
+def incident_ids(query: str) -> set[str]:
+    return set(re.findall(r"(?<![A-Z0-9])INC-\d+(?![A-Z0-9])", query.upper()))
+
+
+def _render(nodes) -> tuple[str, list[RetrievedDoc]]:
     if not nodes:
-        return "未检索到匹配文档；建议放宽 module/doc_type 过滤条件或调整 query 关键词后重试。"
-    return "\n".join(
-        f"[{node.node_id}] {node.metadata} -> {node.get_content().strip()}" for node in nodes
-    )
+        return "未检索到匹配文档；建议放宽 module/doc_type 过滤条件或调整 query 关键词后重试。", []
+    docs = [RetrievedDoc(node.node_id, node.metadata["module"], node.metadata["doc_type"],
+                         node.get_content().strip()) for node in nodes]
+    return "\n".join(doc.render() for doc in docs), docs
 
 
 def search_docs(
@@ -147,7 +164,18 @@ def search_docs(
     *,
     offline: bool = False,
 ) -> str:
-    """基于 LlamaIndex 执行带元数据过滤的文档检索，返回格式化片段供 Agent 推理。"""
+    """保留直接调用的文本接口。"""
+    return search_with_documents(query, module, doc_type, offline=offline)[0]
+
+
+def search_with_documents(
+    query: str,
+    module: Optional[Module] = None,
+    doc_type: Optional[Literal["spec", "postmortem"]] = None,
+    *,
+    offline: bool = False,
+) -> tuple[str, list[RetrievedDoc]]:
+    """一次检索同时提供工具文本与结构化证据。"""
     started = perf_counter()
     stage = "filters"
     try:
@@ -155,7 +183,7 @@ def search_docs(
             "search.start query_length=%d module=%s doc_type=%s offline_requested=%s",
             len(query), module or "*", doc_type or "*", offline,
         )
-        ids = set(re.findall(r"(?<![A-Z0-9])INC-\d+(?![A-Z0-9])", query.upper()))
+        ids = incident_ids(query)
         if ids:
             matches = [
                 doc for doc in _documents() if doc.node_id in ids
@@ -231,4 +259,4 @@ def search_docs(
         )
         # 远端异常可能携带请求信息，不把原文传给 Agent。
         detail = str(exc) if stage == "config" else f"stage={stage}"
-        return f"[Tool Error - search_docs] {type(exc).__name__}: {detail}"
+        return f"[Tool Error - search_docs] {type(exc).__name__}: {detail}", []

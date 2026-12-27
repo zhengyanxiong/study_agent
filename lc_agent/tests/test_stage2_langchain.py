@@ -404,14 +404,14 @@ class KnowledgeTests(unittest.TestCase):
             ("查", [["search_docs", {"query": "INC-204"}]]),
             ("换词", [["search_docs", {"query": "INC-204 原因"}]]),
             ("提交", [["finish", {"answer": "无依据的结论"}]]),
-        ], evaluations=[Evaluation(passed=False, feedback="缺少修复依据")],
+        ], evaluations=[Evaluation(passed=False, feedback="缺少修复依据", missing_evidence=["修复依据"])],
             reflections=[Reflection(reflection="引用原文")])
         agent = LangChainResearchAgent(self.tools, LongTermMemory(), brain)
         with patch.object(brain, "plan", wraps=brain.plan) as planner:
             state = agent.run("u", "查复盘")
         self.assertEqual(state.status, "PARTIAL")
         self.assertFalse(state.success)
-        self.assertIn("无新增文档", state.trajectory[1]["observation"])
+        self.assertEqual(state.trajectory[1]["retrieval"], "cache")
         self.assertIn("缺少修复依据", planner.call_args.kwargs["memories"])
         self.assertIn("引用原文", planner.call_args.kwargs["memories"])
         self.assertNotIn("run_python", planner.call_args.kwargs["memories"])

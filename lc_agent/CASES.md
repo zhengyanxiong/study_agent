@@ -42,3 +42,10 @@ python -m lc_agent --cases lc_agent/cases.json --model deepseek-flash --json
 
 - `requests` 包含重试。只有报告了有效缓存计数的 `measured` 次请求参与 token 汇总。没有可计算的输入时 `hit_rate` 为 null，明确报告零命中时为 0。
 - 跨用例用总 cached_tokens 除以总 prompt_tokens。一起对照 uncached_tokens、检索次数和验收结果，避免把任务路径变化当作缓存收益。仅凭缓存命中无法确定命中了哪段文本。
+
+## 区分检索请求与实际检索
+
+- `search_requests` 统计进入检索调度的请求，`searches` 统计实际调用工具的次数。原有 `max_searches` 仍限制实际调用。对比模型决策时同时查看两者。
+- `search_cache_hits` 统计同一任务内复用相同查询结果或已知故障编号的次数。过滤条件必须兼容。检索未命中、工具出错均不写入缓存。这里与索引缓存、模型 KV Cache 分开计算。
+- `blocked_searches` 表示已有先前轮次的知识库证据，评估未指出补查缺口时拦下的请求。换词的语义查询仍可能实际检索到重复文档，查看轨迹中“无新增文档”的提示。
+- `state.evidence.documents` 记录文档原文、元数据、首次命中的查询及轮次。重试时只将先前轮次的文档作为固定上下文。若仅需修订或补交答案，`plan_source` 为 `reuse`，跳过反思与重新规划，直接要求提交后再次验收。

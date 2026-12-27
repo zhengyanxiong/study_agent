@@ -53,7 +53,8 @@ def cache_stats(calls):
 
 
 def check_case(case, state, calls):
-    searches = [item for item in state.trajectory if item.get("tool") == "search_docs"]
+    attempts = [item for item in state.trajectory if item.get("tool") == "search_docs"]
+    searches = [item for item in attempts if not item.get("retrieval")]
     docs = set()
     for item in searches:
         docs.update(re.findall(r"^\[([A-Z]+-[A-Z0-9-]+)\]", item["observation"], re.M))
@@ -72,6 +73,9 @@ def check_case(case, state, calls):
             failures.append(f"答案缺少 {word}")
     return dict(id=case.id, passed=not failures, failures=failures, status=state.status,
                 trials=state.trial, searches=len(searches), documents=sorted(docs),
+                search_requests=len(attempts),
+                search_cache_hits=sum(item.get("retrieval") == "cache" for item in attempts),
+                blocked_searches=sum(item.get("retrieval") == "blocked" for item in attempts),
                 requests=dict(Counter(c["kind"] for c in calls)),
                 kv_cache=dict(all_chat=cache_stats(calls),
                               react_step=cache_stats(c for c in calls if c.get("stage") == "react_step")))

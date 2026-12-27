@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from pydantic import ValidationError
 
 from common_data import AgentState, MemoryItem
 
+from llama_agent.llama import SearchDocsArgs
+from .evidence import EvidenceStore
 from .memory import LongTermMemory
 from .schemas import Evaluation, Reflection
 from model_trace import stage
@@ -37,6 +38,10 @@ EMPTY_FINISH = "finish 必须提供非空 answer"
 @dataclass
 class ResearchState(AgentState):
     status: str = "FAILED"
+    evidence: EvidenceStore = field(default_factory=EvidenceStore)
+    missing_evidence: list[str] = field(default_factory=list)
+    needs_other_tools: bool = False
+    retry_context: str = ""
 
 
 class Brain(Protocol):
@@ -111,11 +116,9 @@ class LangChainResearchAgent:
             return "（无计划）"
         return "\n".join(f"{index}. {step}" for index, step in enumerate(state.plan, start=1))
 
-    def _format_trajectory(self, state: AgentState, limit: int = TRAJECTORY_LIMIT) -> str:
+    def _format_trajectory(self, state: ResearchState, limit: int = TRAJECTORY_LIMIT) -> str:
         items = self._current_trial_items(state)
-        if not items:
-            return "（尚无执行记录）"
-        lines = []
+        lines = [state.retry_context] if state.retry_context else []
         for item in items[-limit:]:
             lines.append(
                 f"- trial={item.get('trial')} step={item.get('step')} "
@@ -123,7 +126,7 @@ class LangChainResearchAgent:
                 f"action={_truncate(item.get('action', ''), 160)} | "
                 f"observation={_truncate(item.get('observation', ''))}"
             )
-        return "\n".join(lines)
+        return "\n".join(lines) or "（尚无执行记录）"
 
     @staticmethod
     def _format_memories(recalled: List[MemoryItem]) -> str:
@@ -139,13 +142,17 @@ class LangChainResearchAgent:
 
     # ---------- 1) Plan ----------
     @stage
-    def _plan(self, state: AgentState, recalled: List[MemoryItem], feedback: str) -> List[str]:
+    def _plan(self, state: ResearchState, recalled: List[MemoryItem], feedback: str) -> List[str]:
         steps: List[str] = []
         if self.brain is not None:
             try:
                 context = self._format_memories(recalled)
+                if state.retry_context:
+                    context += "\n" + state.retry_context
                 if feedback:
-                    context += f"\n上次反馈：{feedback}\n反思：{self._format_reflections(state)}"
+                    if not state.retry_context:
+                        context += f"\n上次反馈：{feedback}"
+                    context += f"\n反思：{self._format_reflections(state)}"
                 context += f"\n本轮最多 {self.max_steps_per_trial} 步，含 finish。可用工具：\n"
                 context += "\n".join(f"{t.name}: {t.description}" for t in self.tools.values())
                 steps = self.brain.plan(goal=state.goal, memories=context)
@@ -198,7 +205,7 @@ class LangChainResearchAgent:
     @stage
     def _react_step(
         self,
-        state: AgentState,
+        state: ResearchState,
         step_index: int,
         force_finish: bool = False,
     ) -> Tuple[str, Optional[Tuple[str, Dict[str, Any]]], str]:
@@ -236,7 +243,7 @@ class LangChainResearchAgent:
     @stage
     def _execute_action(
         self,
-        state: AgentState,
+        state: ResearchState,
         tool_name: str,
         tool_args: Dict[str, Any],
     ) -> Tuple[str, bool]:
@@ -255,7 +262,18 @@ class LangChainResearchAgent:
             return f"[Error] 未找到工具: {tool_name}", False
 
         try:
-            observation = tool.invoke(tool_args)
+            if tool_name == "search_docs" and getattr(tool, "response_format", None) == "content_and_artifact":
+                args = SearchDocsArgs.model_validate(tool_args)
+                message = tool.invoke(dict(type="tool_call", name=tool_name, args=tool_args,
+                                           id=f"trial-{state.trial}-step-{state.current_step_idx}"))
+                docs = message.artifact or []
+                fresh = state.evidence.record(args, docs, state.trial, state.current_step_idx)
+                if docs and not fresh:
+                    return "[Guard] 本次检索无新增文档，请依据已有证据提交：" + ", ".join(
+                        doc.doc_id for doc in docs), False
+                observation = "\n".join(doc.render() for doc in fresh) if fresh else message.content
+            else:
+                observation = tool.invoke(tool_args)
         except ValidationError as exc:
             # 参数不合法时不执行工具，把错误作为 Observation 回灌，下一轮还有机会改
             return f"[Validation] 工具参数不符合 Schema: {_truncate(exc, 200)}", False
@@ -271,11 +289,10 @@ class LangChainResearchAgent:
         return observation, False
 
     # ---------- 4) 单轮步骤循环 ----------
-    def _run_trial_steps(self, state: AgentState) -> None:
+    def _run_trial_steps(self, state: ResearchState, *, submit_only: bool = False) -> None:
         seen_actions: set = set()
-        seen_docs: set[str] = set()
         correcting = False
-        force_finish = False
+        force_finish = submit_only
 
         for step_index in range(1, self.max_steps_per_trial + 1):
             state.current_step_idx = step_index
@@ -322,8 +339,25 @@ class LangChainResearchAgent:
                 ensure_ascii=False,
                 sort_keys=True,
             )
+            if tool_name == "search_docs":
+                try:
+                    cached = state.evidence.lookup(SearchDocsArgs.model_validate(tool_args))
+                except ValidationError:
+                    cached = []  # 交给工具层统一报告参数错误
+                blocked = state.trial > 1 and bool(state.evidence.documents) and not state.missing_evidence
+                if cached or blocked:
+                    reason = ("已复用 " + ", ".join(cached)) if cached else "评估未指出需要补查的知识库证据"
+                    force_finish = self.docs_only and not state.missing_evidence
+                    state.trajectory.append(dict(
+                        trial=str(state.trial), step=str(step_index), source=source,
+                        thought=thought, action=signature, tool=tool_name,
+                        retrieval="cache" if cached else "blocked",
+                        observation=f"[Guard] {reason}，请依据已有原文继续，不要重复检索。",
+                    ))
+                    logger.info("检索已跳过 trial=%d step=%d %s", state.trial, step_index, reason)
+                    continue
             if signature in seen_actions:
-                can_submit = self.docs_only and bool(seen_docs) and step_index < self.max_steps_per_trial
+                can_submit = self.docs_only and bool(state.evidence.documents) and step_index < self.max_steps_per_trial
                 state.trajectory.append(
                     {
                         "trial": str(state.trial),
@@ -342,13 +376,9 @@ class LangChainResearchAgent:
             seen_actions.add(signature)
 
             observation, should_finish = self._execute_action(state, tool_name, tool_args)
-            if tool_name == "search_docs":
-                ids = set(re.findall(r"^\[((?:INC|SPEC)-[A-Z0-9-]+)\]", observation, re.M))
-                if ids and not ids.difference(seen_docs):
-                    observation = "[Guard] 本次检索无新增文档，请依据已有证据提交：" + ", ".join(sorted(ids))
-                    force_finish = self.docs_only
-                    logger.info("检索无新增证据 trial=%d step=%d", state.trial, step_index)
-                seen_docs.update(ids)
+            if tool_name == "search_docs" and observation.startswith("[Guard]"):
+                force_finish = self.docs_only
+                logger.info("检索无新增证据 trial=%d step=%d", state.trial, step_index)
             state.trajectory.append(
                 {
                     "trial": str(state.trial),
@@ -384,10 +414,11 @@ class LangChainResearchAgent:
         return False, "本地兜底评估：所有工具调用均失败或没有产生可用观察。"
 
     @stage
-    def _evaluate(self, state: AgentState) -> Tuple[bool, str, Optional[str]]:
+    def _evaluate(self, state: ResearchState) -> Tuple[bool, str, Optional[str]]:
+        state.missing_evidence = []
+        state.needs_other_tools = False
         if self.docs_only:
-            hits = self._evidence(state)
-            if not hits:
+            if not state.evidence.documents:
                 return False, "未检索到匹配文档，无法依据知识库回答。", None
             if self.brain and not state.draft_answer:
                 return False, "已有检索证据，请在预算内调用 finish 提交答案。", None
@@ -402,6 +433,8 @@ class LangChainResearchAgent:
             except Exception as exc:  # noqa: BLE001
                 self._record(state, "evaluate", exc)
             else:
+                state.missing_evidence = [gap.strip() for gap in result.missing_evidence if gap.strip()]
+                state.needs_other_tools = result.needs_other_tools
                 if result.passed and not state.draft_answer:
                     return False, "尚未通过 finish 提交有效草稿。", None
                 passed = bool(result.passed)
@@ -420,7 +453,7 @@ class LangChainResearchAgent:
 
     # ---------- 6) Reflexion ----------
     @stage
-    def _reflect(self, state: AgentState, feedback: str) -> str:
+    def _reflect(self, state: ResearchState, feedback: str) -> str:
         reflection = ""
         if self.brain is not None:
             try:
@@ -466,12 +499,6 @@ class LangChainResearchAgent:
                 return f"已完成任务「{state.goal}」。关键观察：{observation}"
         return f"已完成任务「{state.goal}」，但没有产生可展示的观察结果。"
 
-    def _evidence(self, state: AgentState) -> List[str]:
-        return [
-            item["observation"] for item in self._current_trial_items(state)
-            if item.get("tool") == "search_docs" and self._observation_is_usable(item["observation"])
-        ]
-
     def run(self, user_id: str, goal: str) -> ResearchState:
         recalled = self.memory.search(query=goal, user_id=user_id, top_k=3)
         state = ResearchState(user_id=user_id, goal=goal)
@@ -484,14 +511,26 @@ class LangChainResearchAgent:
         )
 
         last_feedback = ""
-        evidence = {}
         for trial in range(1, self.max_trials + 1):
             state.trial = trial
             state.draft_answer = None
             logger.info("trial %d/%d 开始", trial, self.max_trials)
 
-            self._plan(state, recalled, last_feedback)
-            self._run_trial_steps(state)
+            state.retry_context = state.evidence.prior_context(trial)
+            submit_only = False
+            if state.retry_context:
+                state.retry_context += f"\n上轮反馈：{last_feedback}"
+                if state.missing_evidence:
+                    state.retry_context += "\n仅补查这些缺口：" + "、".join(state.missing_evidence)
+                else:
+                    state.retry_context += "\n无需再查知识库，复用以上原文。"
+                    submit_only = not state.needs_other_tools and self.brain is not None and "finish" in self.tools
+            if submit_only:
+                state.plan_source = "reuse"
+                state.plan = ["根据评估反馈修订答案，引用已有证据并调用 finish 提交。"]
+            else:
+                self._plan(state, recalled, last_feedback)
+            self._run_trial_steps(state, submit_only=submit_only)
 
             passed, feedback, final_answer = self._evaluate(state)
             last_feedback = feedback
@@ -510,19 +549,19 @@ class LangChainResearchAgent:
                 )
                 return state
 
-            for block in self._evidence(state):
-                for line in block.splitlines():
-                    evidence.setdefault(line.split("]", 1)[0], line)
-            if trial < self.max_trials:
+            if trial < self.max_trials and (
+                not state.evidence.documents or state.missing_evidence or state.needs_other_tools
+            ):
                 self._reflect(state, feedback)
 
         state.final_answer = (
             f"已达到最大尝试次数（{self.max_trials} 次），仍未完全通过评估。"
             f"最后一次反馈：{last_feedback}"
         )
-        if evidence:
+        if state.evidence.documents:
             state.status = "PARTIAL"
-            state.final_answer = "部分结果（仅列召回原文，未通过评估）：\n" + "\n".join(evidence.values()) + "\n" + state.final_answer
+            text = "\n".join(e.document.render() for e in state.evidence.documents.values())
+            state.final_answer = f"部分结果（仅列召回原文，未通过评估）：\n{text}\n{state.final_answer}"
         state.success = False
         logger.warning("达到最大尝试次数，任务未通过评估")
         return state

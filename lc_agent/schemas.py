@@ -26,6 +26,10 @@ class Evaluation(BaseModel):
 
     passed: bool = Field(description="当前结果是否足以完成目标")
     feedback: str = Field(description="不通过时说明缺什么、下一轮怎么改；通过时可简述理由")
+    missing_evidence: List[str] = Field(
+        default_factory=list, description="只有确需补查知识库时逐项列出缺失的文档或事实。仅缺草稿或需改写时返回空列表"
+    )
+    needs_other_tools: bool = Field(default=False, description="是否还需要知识库之外的工具验证")
     final_answer: str = Field(default="", description="通过时可直接交付给用户的答案")
 
 
